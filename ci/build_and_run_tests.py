@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""To simplify migration between different CI"""
+"""To simplify migration between different CI. Build and run Rust and LiteCore tests."""
 
+import argparse
 import json
 import os
 import shlex
@@ -350,35 +351,68 @@ def run_tests_that_require_server(
         report_llvm_cov(src_root)
 
 
-def selected_tests(options: list[str]) -> tuple[set[str], bool]:
-    """Apply test and coverage options in command-line order"""
-    tests = {CPP_TESTS, RUST_TESTS}
-    use_llvm_cov = False
-    for option in options:
-        if option == "--llvm-cov":
-            use_llvm_cov = True
-        elif option == "--no-llvm-cov":
-            use_llvm_cov = False
-        elif option == "--with-valigrind":
-            tests.add(VALGRIND_TESTS)
-        elif option in TEST_SELECTIONS:
-            tests = {TEST_SELECTIONS[option]}
-        else:
-            message = f"Unknown option {option}"
-            raise SystemExit(message)
-    if use_llvm_cov and VALGRIND_TESTS in tests:
-        raise SystemExit("--llvm-cov cannot be combined with --with-valigrind")
-    return tests, use_llvm_cov
+class SelectTests(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.tests = {self.const}
+
+
+class AddTest(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.tests.add(self.const)
+
+
+def parse_options(options: list[str]) -> tuple[set[str], bool]:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    selection_group = parser.add_argument_group("test selection (options apply in order)")
+    for option, test in TEST_SELECTIONS.items():
+        selection_group.add_argument(
+            option, action=SelectTests, nargs=0, const=test,
+            help=f"Run only {test} tests",
+        )
+    selection_group.add_argument(
+        "--with-valigrind", action=AddTest, nargs=0, const=VALGRIND_TESTS,
+        help="Run selected Rust or server tests under Valgrind",
+    )
+    parser.add_argument(
+        "--llvm-cov", action="store_true", dest="use_llvm_cov",
+        help="Enable LLVM coverage",
+    )
+    parser.add_argument(
+        "--sg-test-document-count",
+        type=int,
+        metavar="COUNT",
+        help="Set SG_TEST_DOCUMENT_COUNT for the Sync Gateway ordering test (default: 10000)",
+    )
+    parser.add_argument(
+        "--sg-test-log",
+        metavar="PATH",
+        help="Set SG_TEST_LOG for child test processes",
+    )
+    args = parser.parse_args(
+        options, namespace=argparse.Namespace(tests={CPP_TESTS, RUST_TESTS})
+    )
+    if args.use_llvm_cov and VALGRIND_TESTS in args.tests:
+        parser.error("--llvm-cov cannot be combined with --with-valigrind")
+    if args.sg_test_document_count is not None:
+        if args.sg_test_document_count < 0:
+            parser.error("--sg-test-document-count must be non-negative")
+        os.environ["SG_TEST_DOCUMENT_COUNT"] = str(args.sg_test_document_count)
+    if args.sg_test_log is not None:
+        os.environ["SG_TEST_LOG"] = args.sg_test_log
+    return args.tests, args.use_llvm_cov
 
 
 @show_timing
 def main() -> None:
     ci_dir = Path(sys.argv[0]).resolve().parent
     src_root = ci_dir.parent
-    if sys.argv[1:2] == ["--chat-stress"]:
+    mode_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    mode_parser.add_argument("--chat-stress", action="store_true")
+    mode, options = mode_parser.parse_known_args(sys.argv[1:])
+    if mode.chat_stress:
         import chat_stress
 
-        settings = chat_stress.settings_from_args(sys.argv[2:], src_root)
+        settings = chat_stress.settings_from_args(options, src_root)
         core_src = src_root / "couchbase-lite-core"
         if core_src.is_dir():
             os.environ.setdefault("COUCHBASE_LITE_CORE_SRC_DIR", str(core_src))
@@ -391,7 +425,7 @@ def main() -> None:
         )
         chat_stress.run(settings, src_root)
         return
-    tests, use_llvm_cov = selected_tests(sys.argv[1:])
+    tests, use_llvm_cov = parse_options(options)
 
     if VALGRIND_TESTS in tests:
         os.environ["VALGRINDFLAGS"] = " ".join(

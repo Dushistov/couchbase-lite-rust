@@ -19,7 +19,6 @@ MIRI_TESTS = "miri"
 RUST_IOS_TESTS = "rust-ios"
 RUST_ANDROID_TESTS = "rust-android"
 RUST_ANDROID_BUILD_ONLY = "rust-android-build-only"
-VALGRIND_TESTS = "valgrind"
 WITH_SERVER_TESTS = "with-server"
 REUSE_CPP_ONLY_BUILD = "reuse-cpp-only-build"
 
@@ -351,26 +350,17 @@ def run_tests_that_require_server(
         report_llvm_cov(src_root)
 
 
-class SelectTests(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        namespace.tests = {self.const}
-
-
-class AddTest(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        namespace.tests.add(self.const)
-
-
-def parse_options(options: list[str]) -> tuple[set[str], bool]:
+def parse_options(options: list[str]) -> tuple[set[str], bool, bool]:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    selection_group = parser.add_argument_group("test selection (options apply in order)")
+    selection_group = parser.add_argument_group("test selection (choose at most one)")
+    selection = selection_group.add_mutually_exclusive_group()
     for option, test in TEST_SELECTIONS.items():
-        selection_group.add_argument(
-            option, action=SelectTests, nargs=0, const=test,
+        selection.add_argument(
+            option, action="store_const", dest="selected_test", const=test,
             help=f"Run only {test} tests",
         )
-    selection_group.add_argument(
-        "--with-valigrind", action=AddTest, nargs=0, const=VALGRIND_TESTS,
+    parser.add_argument(
+        "--with-valigrind", action="store_true", dest="use_valgrind",
         help="Run selected Rust or server tests under Valgrind",
     )
     parser.add_argument(
@@ -388,18 +378,22 @@ def parse_options(options: list[str]) -> tuple[set[str], bool]:
         metavar="PATH",
         help="Set SG_TEST_LOG for child test processes",
     )
-    args = parser.parse_args(
-        options, namespace=argparse.Namespace(tests={CPP_TESTS, RUST_TESTS})
-    )
-    if args.use_llvm_cov and VALGRIND_TESTS in args.tests:
+    args = parser.parse_args(options)
+    tests = {args.selected_test} if args.selected_test is not None else {CPP_TESTS, RUST_TESTS}
+    if args.use_llvm_cov and args.use_valgrind:
         parser.error("--llvm-cov cannot be combined with --with-valigrind")
+    if tests.isdisjoint({RUST_TESTS, WITH_SERVER_TESTS}):
+        if args.use_valgrind:
+            parser.error("--with-valigrind requires Rust or Sync Gateway tests")
+        if args.use_llvm_cov:
+            parser.error("--llvm-cov requires Rust or Sync Gateway tests")
     if args.sg_test_document_count is not None:
         if args.sg_test_document_count < 0:
             parser.error("--sg-test-document-count must be non-negative")
         os.environ["SG_TEST_DOCUMENT_COUNT"] = str(args.sg_test_document_count)
     if args.sg_test_log is not None:
         os.environ["SG_TEST_LOG"] = args.sg_test_log
-    return args.tests, args.use_llvm_cov
+    return tests, args.use_valgrind, args.use_llvm_cov
 
 
 @show_timing
@@ -425,9 +419,9 @@ def main() -> None:
         )
         chat_stress.run(settings, src_root)
         return
-    tests, use_llvm_cov = parse_options(options)
+    tests, use_valgrind, use_llvm_cov = parse_options(options)
 
-    if VALGRIND_TESTS in tests:
+    if use_valgrind:
         os.environ["VALGRINDFLAGS"] = " ".join(
             filter(
                 None,
@@ -444,7 +438,7 @@ def main() -> None:
         build_and_test_cpp_part(src_root)
     if RUST_TESTS in tests:
         build_and_test_rust_part(
-            src_root, use_valgrind=VALGRIND_TESTS in tests, use_llvm_cov=use_llvm_cov
+            src_root, use_valgrind=use_valgrind, use_llvm_cov=use_llvm_cov
         )
     if MIRI_TESTS in tests:
         run_miri_tests(src_root)
@@ -456,7 +450,7 @@ def main() -> None:
         )
     if WITH_SERVER_TESTS in tests:
         run_tests_that_require_server(
-            src_root, use_valgrind=VALGRIND_TESTS in tests, use_llvm_cov=use_llvm_cov
+            src_root, use_valgrind=use_valgrind, use_llvm_cov=use_llvm_cov
         )
     if REUSE_CPP_ONLY_BUILD in tests:
         cargo_check_sys_with_external_couchbase_lite(src_root)

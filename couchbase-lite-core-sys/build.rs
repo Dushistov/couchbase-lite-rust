@@ -647,6 +647,24 @@ fn extract_name_from_c4_macro(
 fn cmake_build_src_dir(src_dir: &Path) -> Vec<PathBuf> {
     println!("cargo:rerun-if-changed=cmake/rust.cmake");
     let mut cmake_config = cmake::Config::new(src_dir);
+    if getenv_unwrap("TARGET").contains("msvc") {
+        // Match Rust's non-debug CRT while keeping CMake's Debug configuration
+        // and LiteCore's DEBUG assertions. Older subprojects need CMP0091 too.
+        // TODO: remove this code, when https://github.com/rust-lang/cmake-rs/issues/277 would be fixed
+        let static_crt = getenv_unwrap("CARGO_CFG_TARGET_FEATURE")
+            .split(',')
+            .any(|feature| feature == "crt-static");
+        cmake_config
+            .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
+            .define(
+                "CMAKE_MSVC_RUNTIME_LIBRARY",
+                if static_crt {
+                    "MultiThreaded"
+                } else {
+                    "MultiThreadedDLL"
+                },
+            );
+    }
     cmake_config
         .define("DISABLE_LTO_BUILD", "True")
         .define("ENABLE_TESTING", "False")

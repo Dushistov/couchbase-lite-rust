@@ -28,7 +28,7 @@ on:
         type: string
 env:
   RUST_BACKTRACE: 1
-  CLC_STABLE_HASH: "897b62e65d9ff3156d5cdb531e1ab1d9b82ac827"
+  CLC_STABLE_HASH: "680f58edef737aaa4efebdc5ca70c176b07de0bb"
 jobs:
   chat-stress:
     name: Real Sync Gateway chat stress

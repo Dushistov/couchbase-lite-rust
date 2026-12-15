@@ -94,7 +94,14 @@ fn link_native_libraries(sdir: &Path, target: &str) {
         "mbedtls",
         "mbedx509",
     ] {
-        println!("cargo:rustc-link-lib=static={lib}");
+        if is_msvc && lib == "LiteCoreStatic" {
+            // Keep mbedThreading.cc's static initializer, which registers the
+            // Windows mbedTLS mutex callbacks. The modifier also propagates
+            // through this crate's rlib to downstream binaries.
+            println!("cargo:rustc-link-lib=static:+whole-archive={lib}");
+        } else {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
         if let Ok(full_path) = find_full_library_path(&native_libs_search_paths, lib) {
             println!("cargo:rerun-if-changed={}", full_path.display());
         }

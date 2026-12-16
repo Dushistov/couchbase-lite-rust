@@ -50,7 +50,7 @@ impl FLSlice {
     ///
     /// For nonempty slices, uphold [`slice::from_raw_parts`]'s contract for `'a`
     #[inline]
-    pub unsafe fn as_bytes_unchecked<'a>(self) -> &'a [u8] {
+    pub const unsafe fn as_bytes_unchecked<'a>(self) -> &'a [u8] {
         if self.size == 0 {
             &[]
         } else {
@@ -64,7 +64,7 @@ impl FLSlice {
     ///
     /// Same as [`FLSlice::as_bytes_unchecked`]
     #[inline]
-    pub unsafe fn as_str_unchecked<'a>(self) -> Result<&'a str, str::Utf8Error> {
+    pub const unsafe fn as_str_unchecked<'a>(self) -> Result<&'a str, str::Utf8Error> {
         str::from_utf8(self.as_bytes_unchecked())
     }
 }

@@ -360,7 +360,7 @@ def parse_options(options: list[str]) -> tuple[set[str], bool, bool]:
             help=f"Run only {test} tests",
         )
     parser.add_argument(
-        "--with-valigrind", action="store_true", dest="use_valgrind",
+        "--with-valgrind", action="store_true", dest="use_valgrind",
         help="Run selected Rust or server tests under Valgrind",
     )
     parser.add_argument(
@@ -381,10 +381,10 @@ def parse_options(options: list[str]) -> tuple[set[str], bool, bool]:
     args = parser.parse_args(options)
     tests = {args.selected_test} if args.selected_test is not None else {CPP_TESTS, RUST_TESTS}
     if args.use_llvm_cov and args.use_valgrind:
-        parser.error("--llvm-cov cannot be combined with --with-valigrind")
+        parser.error("--llvm-cov cannot be combined with --with-valgrind")
     if tests.isdisjoint({RUST_TESTS, WITH_SERVER_TESTS}):
         if args.use_valgrind:
-            parser.error("--with-valigrind requires Rust or Sync Gateway tests")
+            parser.error("--with-valgrind requires Rust or Sync Gateway tests")
         if args.use_llvm_cov:
             parser.error("--llvm-cov requires Rust or Sync Gateway tests")
     if args.sg_test_document_count is not None:

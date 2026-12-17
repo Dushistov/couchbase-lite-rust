@@ -215,10 +215,14 @@ impl Database {
         Ok(())
     }
 
-    /// Remove all database observers
+    /// Remove all database observers and their pending notifications
     #[inline]
     pub fn clear_observers(&mut self) {
         self.db_observers.clear();
+        self.db_events
+            .lock()
+            .expect("db_events lock failed")
+            .clear();
     }
 
     /// Get observed changes for this database
@@ -433,3 +437,28 @@ impl Database {
 }
 
 static DB_LOG_HANDLER: Once = Once::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clear_observers_discards_pending_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer-repro.cblite2");
+        let mut db = Database::open_with_flags(&path, DatabaseFlags::CREATE).unwrap();
+        db.register_observer(|| {}).unwrap();
+
+        {
+            let mut tx = db.transaction().unwrap();
+            let body = std::collections::BTreeMap::from([("value", 1u32)]);
+            let mut doc = Document::new_with_id("doc", &body).unwrap();
+            tx.save(&mut doc).unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(db.db_events.lock().unwrap().len(), 1);
+        db.clear_observers();
+        assert!(db.db_events.lock().unwrap().is_empty());
+    }
+}

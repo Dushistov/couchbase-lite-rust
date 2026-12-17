@@ -233,7 +233,7 @@ jobs:
           cargo install cargo-valgrind
         shell: bash
       - name: Run Rust tests under Valgrind
-        run: python ci/build_and_run_tests.py --rust-only --with-valigrind
+        run: python ci/build_and_run_tests.py --rust-only --with-valgrind
   network-tests:
     name: Sync Gateway tests (${{ matrix.versions }})
     runs-on: ubuntu-22.04
@@ -290,7 +290,7 @@ jobs:
         id: network_valgrind_fixture
         run: python ci/docker-up-down.py up $SERVER_COMPONENTS_VERSION_OPTION
       - name: Run Sync Gateway tests under Valgrind
-        run: python ci/build_and_run_tests.py --with-server-only --with-valigrind
+        run: python ci/build_and_run_tests.py --with-server-only --with-valgrind
       - name: Stop Sync Gateway after Valgrind
         if: always() && (steps.network_valgrind_fixture.outcome == 'success' || steps.network_valgrind_fixture.outcome == 'failure')
         run: python ci/docker-up-down.py down $SERVER_COMPONENTS_VERSION_OPTION

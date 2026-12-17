@@ -215,9 +215,10 @@ struct FfiCore<P> {
     phase: PhantomData<P>,
 }
 
+// to track conext (current socket) in debug output
 impl<P> From<&FfiCore<P>> for usize {
     fn from(core: &FfiCore<P>) -> Self {
-        core.socket.as_ptr() as usize
+        core.socket.as_ptr().addr()
     }
 }
 
@@ -360,7 +361,7 @@ unsafe extern "C" fn ws_open(
     );
     let handle: &Handle = &*(context as *mut Handle);
 
-    let request = c4address_to_request(c4sock as usize, &*addr, options);
+    let request = c4address_to_request(c4sock.addr(), &*addr, options);
     info!(
         "c4sock {c4sock:?}: open was called with uri: {:?}",
         request.as_ref().map(|(request, _)| request.uri())

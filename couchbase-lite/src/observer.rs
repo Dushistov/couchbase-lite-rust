@@ -71,8 +71,8 @@ impl DatabaseObserver {
                 error.into()
             })
     }
-    pub(crate) fn match_obs_ptr(&self, obs_ptr: usize) -> bool {
-        self.inner.as_ptr().addr() == obs_ptr
+    pub(crate) fn match_obs_addr(&self, obs_addr: usize) -> bool {
+        self.inner.as_ptr().addr() == obs_addr
     }
     pub(crate) fn changes_iter<'a>(&'a self) -> DbChangesIter<'a> {
         DbChangesIter { obs: self }
@@ -185,24 +185,24 @@ impl<'db> Iterator for ObserverdChangesIter<'db> {
                 }
                 self.obs_it = None;
             }
-            let obs_ptr = {
+            let obs_addr = {
                 let mut db_events = self.db.db_events.lock().expect("db_events lock failed");
                 if db_events.is_empty() {
                     return None;
                 }
                 let next_event = db_events.iter().next();
-                let obs_ptr = match next_event {
-                    Some(obs_ptr) => *obs_ptr,
+                let obs_addr = match next_event {
+                    Some(obs_addr) => *obs_addr,
                     None => return None,
                 };
-                db_events.remove(&obs_ptr);
-                obs_ptr
+                db_events.remove(&obs_addr);
+                obs_addr
             };
             let obs: Option<&'db DatabaseObserver> = self
                 .db
                 .db_observers
                 .iter()
-                .find(|obs| obs.match_obs_ptr(obs_ptr));
+                .find(|obs| obs.match_obs_addr(obs_addr));
             if let Some(obs) = obs {
                 self.obs_it = Some(obs.changes_iter());
             }

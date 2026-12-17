@@ -4,3 +4,5 @@ target/
 Cargo.lock
 logs/
 done/
+couchbase-projects/
+couchbase-lite-core/

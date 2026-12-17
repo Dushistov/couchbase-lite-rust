@@ -71,9 +71,8 @@ impl DatabaseObserver {
                 error.into()
             })
     }
-
     pub(crate) fn match_obs_ptr(&self, obs_ptr: usize) -> bool {
-        self.inner.as_ptr() as usize == obs_ptr
+        self.inner.as_ptr().addr() == obs_ptr
     }
     pub(crate) fn changes_iter<'a>(&'a self) -> DbChangesIter<'a> {
         DbChangesIter { obs: self }

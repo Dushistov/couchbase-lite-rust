@@ -79,6 +79,7 @@ impl<'a> DatabaseConfig<'a> {
 /// A connection to a couchbase-lite database.
 pub struct Database {
     pub(crate) inner: DbInner,
+    // Hold pointers to [`ffi::C4CollectionObserver`], but becase of ffi::C4CollectionObserver not [`Send`] we use usize
     pub(crate) db_events: Arc<Mutex<HashSet<usize>>>,
     pub(crate) db_observers: Vec<DatabaseObserver>,
 }
@@ -199,7 +200,7 @@ impl Database {
             {
                 match db_events.lock() {
                     Ok(mut db_events) => {
-                        db_events.insert(obs as usize);
+                        db_events.insert(obs.addr());
                     }
                     Err(err) => {
                         error!(

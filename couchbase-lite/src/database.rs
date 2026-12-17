@@ -330,7 +330,7 @@ impl Database {
                 language: language.as_ptr(),
                 disableStemming: index_options.disable_stemming,
                 ignoreDiacritics: index_options.ignore_diacritics,
-                stopWords: stop_words.map_or(ptr::null(), |x| x.as_ptr()),
+                stopWords: stop_words.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
                 unnestPath: ptr::null(),
                 where_: ptr::null(),
             };
@@ -442,6 +442,30 @@ static DB_LOG_HANDLER: Once = Once::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_full_text_index_keeps_custom_stop_words_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom-stop-words.cblite2");
+        let mut db = Database::open_with_flags(&path, DatabaseFlags::CREATE).unwrap();
+
+        db.create_index(
+            "by_text",
+            r#"[[".text"]]"#,
+            IndexType::FullTextIndex,
+            Some(IndexOptions {
+                language: "en",
+                stop_words: Some(&["gossamer", "unfathomable", "transmogrification"]),
+                ..IndexOptions::default()
+            }),
+        )
+        .unwrap();
+
+        let mut indexes = db.get_indexes().unwrap();
+        let index = indexes.next().unwrap().unwrap();
+        assert_eq!(index.name_as_str().unwrap(), "by_text");
+        assert_eq!(index.type_(), C4IndexType::kC4FullTextIndex);
+    }
 
     #[test]
     fn test_clear_observers_discards_pending_events() {

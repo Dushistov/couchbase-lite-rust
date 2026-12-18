@@ -1,3 +1,4 @@
+mod callbacks;
 #[cfg(feature = "use-tokio-websocket")]
 mod tokio_socket;
 
@@ -7,31 +8,19 @@ use crate::{
         c4address_fromURL, c4repl_free, c4repl_getStatus, c4repl_new, c4repl_retry, c4repl_start,
         c4repl_stop, kC4DefaultCollectionSpec, C4Address, C4CollectionSpec, C4DocumentEnded,
         C4Progress, C4ReplicationCollection, C4Replicator, C4ReplicatorActivityLevel,
-        C4ReplicatorDocumentsEndedCallback, C4ReplicatorMode, C4ReplicatorParameters,
-        C4ReplicatorStatus, C4ReplicatorStatusChangedCallback, C4ReplicatorValidationFunction,
-        C4RevisionFlags, C4String, FLDict, FLSliceResult,
+        C4ReplicatorMode, C4ReplicatorParameters, C4ReplicatorStatus, C4RevisionFlags, C4String,
+        FLDict, FLSliceResult,
     },
     Database,
 };
-use log::{info, trace};
-use std::{
-    mem::{self, DropGuard, MaybeUninit},
-    num::NonZero,
-    os::raw::c_void,
-    ptr,
-    ptr::NonNull,
-    slice, str,
-    sync::Once,
-};
+use callbacks::Callbacks;
+use log::trace;
+use std::{mem::MaybeUninit, num::NonZero, ptr, ptr::NonNull, str, sync::Once};
 
 /// Replicator of database
 pub struct Replicator {
     inner: NonNull<C4Replicator>,
-    validation: C4ReplicatorValidationFunction,
-    c_callback_on_status_changed: C4ReplicatorStatusChangedCallback,
-    c_callback_on_documents_ended: C4ReplicatorDocumentsEndedCallback,
-    free_callback_f: unsafe fn(_: *mut c_void),
-    boxed_callback_f: NonNull<c_void>,
+    callbacks: Option<Callbacks>,
     mode: ReplicatorMode,
     heartbeat_secs: Option<i32>,
 }
@@ -169,16 +158,6 @@ impl Default
     }
 }
 
-struct CallbackContext<
-    ValidationCb: ReplicatorValidationFunction,
-    StateCb: ReplicatorStatusChangedCallback,
-    DocumentsEndedCb: ReplicatorDocumentsEndedCallback,
-> {
-    validation_cb: ValidationCb,
-    state_cb: StateCb,
-    docs_ended_cb: DocumentsEndedCb,
-}
-
 #[derive(Clone)]
 pub enum ReplicatorAuthentication {
     SessionToken(Box<str>),
@@ -194,14 +173,12 @@ pub enum ReplicatorAuthentication {
 unsafe impl Send for Replicator {}
 
 impl Drop for Replicator {
-    #[inline]
     fn drop(&mut self) {
         trace!("repl drop {:?}", self.inner.as_ptr());
         unsafe {
             // c4repl_free releases our reference without stopping replication.
             c4repl_stop(self.inner.as_ptr());
             c4repl_free(self.inner.as_ptr());
-            (self.free_callback_f)(self.boxed_callback_f.as_ptr());
         }
     }
 }
@@ -237,73 +214,6 @@ impl Replicator {
         StateCallback: ReplicatorStatusChangedCallback,
         DocumentsEndedCallback: ReplicatorDocumentsEndedCallback,
     {
-        unsafe extern "C" fn call_validation<F, F2, F3>(
-            coll_spec: C4CollectionSpec,
-            doc_id: C4String,
-            rev_id: C4String,
-            flags: C4RevisionFlags,
-            body: FLDict,
-            ctx: *mut c_void,
-        ) -> bool
-        where
-            F: ReplicatorValidationFunction,
-            F2: ReplicatorStatusChangedCallback,
-            F3: ReplicatorDocumentsEndedCallback,
-        {
-            let ctx = ctx as *mut CallbackContext<F, F2, F3>;
-            assert!(
-                !ctx.is_null(),
-                "Replicator::call_validation: Internal error - null function pointer"
-            );
-            ((*ctx).validation_cb)(coll_spec, doc_id, rev_id, flags, body)
-        }
-
-        unsafe extern "C" fn call_on_status_changed<F1, F, F3>(
-            c4_repl: *mut C4Replicator,
-            status: C4ReplicatorStatus,
-            ctx: *mut c_void,
-        ) where
-            F1: ReplicatorValidationFunction,
-            F: ReplicatorStatusChangedCallback,
-            F3: ReplicatorDocumentsEndedCallback,
-        {
-            info!("on_status_changed: repl {c4_repl:?}, status {status:?}");
-
-            let ctx = ctx as *mut CallbackContext<F1, F, F3>;
-            assert!(
-                !ctx.is_null(),
-                "Replicator::call_on_status_changed: Internal error - null function pointer"
-            );
-            ((*ctx).state_cb)(ReplicatorState::from(status));
-        }
-
-        unsafe extern "C" fn call_on_documents_ended<F1, F2, F>(
-            c4_repl: *mut C4Replicator,
-            pushing: bool,
-            num_docs: usize,
-            docs: *mut *const C4DocumentEnded,
-            ctx: *mut ::std::os::raw::c_void,
-        ) where
-            F1: ReplicatorValidationFunction,
-            F2: ReplicatorStatusChangedCallback,
-            F: ReplicatorDocumentsEndedCallback,
-        {
-            trace!("on_documents_ended: repl {c4_repl:?} pushing {pushing}, num_docs {num_docs}");
-
-            let ctx = ctx as *mut CallbackContext<F1, F2, F>;
-            assert!(
-                !ctx.is_null(),
-                "Replicator::call_on_documents_ended: Internal error - null function pointer"
-            );
-            let docs: &[*const C4DocumentEnded] = if num_docs == 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(docs, num_docs)
-            };
-            let mut it = docs.iter().map(|x| &**x);
-            ((*ctx).docs_ended_cb)(pushing, &mut it);
-        }
-
         let heartbeat_secs = params
             .heartbeat_interval
             .map(|seconds| {
@@ -312,21 +222,16 @@ impl Replicator {
                 })
             })
             .transpose()?;
-        let ctx = Box::new(CallbackContext {
-            validation_cb: params.validation_cb,
-            state_cb: params.state_changed_callback,
-            docs_ended_cb: params.documents_ended_callback,
-        });
-        let ctx_p = Box::into_raw(ctx);
+        let callbacks = Callbacks::new(
+            params.validation_cb,
+            params.state_changed_callback,
+            params.documents_ended_callback,
+        );
         Replicator::do_new(
             db,
             url,
             &params.auth,
-            free_boxed_value::<CallbackContext<ValidationF, StateCallback, DocumentsEndedCallback>>,
-            unsafe { NonNull::new_unchecked(ctx_p as *mut c_void) },
-            Some(call_validation::<ValidationF, StateCallback, DocumentsEndedCallback>),
-            Some(call_on_status_changed::<ValidationF, StateCallback, DocumentsEndedCallback>),
-            Some(call_on_documents_ended::<ValidationF, StateCallback, DocumentsEndedCallback>),
+            callbacks,
             params.mode,
             heartbeat_secs,
         )
@@ -350,39 +255,25 @@ impl Replicator {
     /// * `auth`  - new auth information
     /// * `reset` - If true, the replicator will reset its checkpoint and start replication from the beginning.
     pub fn restart(
-        self,
+        mut self,
         db: &Database,
         url: &str,
         auth: &ReplicatorAuthentication,
         reset: bool,
     ) -> Result<Self> {
+        // Keep this pattern exhaustive so field changes require reviewing restart.
         let Replicator {
-            inner: prev_inner,
-            free_callback_f,
-            boxed_callback_f,
-            validation,
-            c_callback_on_status_changed,
-            c_callback_on_documents_ended,
+            inner: _,
+            callbacks,
             mode,
             heartbeat_secs,
-        } = self;
-        mem::forget(self);
-        unsafe {
-            c4repl_stop(prev_inner.as_ptr());
-            c4repl_free(prev_inner.as_ptr());
-        }
-        let mut repl = Replicator::do_new(
-            db,
-            url,
-            auth,
-            free_callback_f,
-            boxed_callback_f,
-            validation,
-            c_callback_on_status_changed,
-            c_callback_on_documents_ended,
-            mode,
-            heartbeat_secs,
-        )?;
+        } = &mut self;
+        let callbacks = callbacks.take().expect("replicator callbacks missing");
+        let mode = *mode;
+        let heartbeat_secs = *heartbeat_secs;
+        // stop and delete old replicator
+        drop(self);
+        let mut repl = Replicator::do_new(db, url, auth, callbacks, mode, heartbeat_secs)?;
         repl.start(reset)?;
         Ok(repl)
     }
@@ -404,19 +295,12 @@ impl Replicator {
         db: &Database,
         url: &str,
         auth: &ReplicatorAuthentication,
-        free_callback_f: unsafe fn(_: *mut c_void),
-        boxed_callback_f: NonNull<c_void>,
-        validation: C4ReplicatorValidationFunction,
-        call_on_status_changed: C4ReplicatorStatusChangedCallback,
-        call_on_documents_ended: C4ReplicatorDocumentsEndedCallback,
+        callbacks: Callbacks,
         mode: ReplicatorMode,
         heartbeat_secs: Option<i32>,
     ) -> Result<Self> {
         use consts::*;
 
-        let callback_guard = DropGuard::new(boxed_callback_f, |ptr| unsafe {
-            free_callback_f(ptr.as_ptr())
-        });
         let mut remote_addr = MaybeUninit::<C4Address>::uninit();
         let mut db_name = C4String::default();
         if !unsafe { c4address_fromURL(url.into(), remote_addr.as_mut_ptr(), &mut db_name) } {
@@ -453,17 +337,17 @@ impl Replicator {
             pull: mode.pull,
             optionsDictFleece: Default::default(),
             pushFilter: None,
-            pullFilter: validation,
-            callbackContext: boxed_callback_f.as_ptr() as *mut c_void,
+            pullFilter: callbacks.validation(),
+            callbackContext: callbacks.context_ptr(),
         };
 
         let repl_params = C4ReplicatorParameters {
-            onStatusChanged: call_on_status_changed,
-            onDocumentsEnded: call_on_documents_ended,
+            onStatusChanged: callbacks.status_changed(),
+            onDocumentsEnded: callbacks.documents_ended(),
             onBlobProgress: None,
             propertyEncryptor: ptr::null_mut(),
             propertyDecryptor: ptr::null_mut(),
-            callbackContext: boxed_callback_f.as_ptr() as *mut c_void,
+            callbackContext: callbacks.context_ptr(),
             socketFactory: ptr::null_mut(),
             optionsDictFleece: options_dict.as_fl_slice(),
             collections: &mut collect_opt,
@@ -482,14 +366,9 @@ impl Replicator {
         };
         trace!("repl new result {repl:?}");
         let inner = NonNull::new(repl).ok_or_else(|| Error::from(c4err))?;
-        let boxed_callback_f = DropGuard::dismiss(callback_guard);
         Ok(Replicator {
             inner,
-            free_callback_f,
-            boxed_callback_f,
-            validation,
-            c_callback_on_status_changed: call_on_status_changed,
-            c_callback_on_documents_ended: call_on_documents_ended,
+            callbacks: Some(callbacks),
             heartbeat_secs,
             mode,
         })
@@ -528,10 +407,6 @@ pub enum ReplicatorState {
     Busy(ReplicatorProgress),
 }
 
-unsafe fn free_boxed_value<T>(p: *mut c_void) {
-    drop(Box::from_raw(p as *mut T));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +427,27 @@ mod tests {
                 let _ = &captured;
             });
         assert!(Replicator::new(&db, "not-a-url", params).is_err());
+        assert_eq!(Arc::strong_count(&context), 1);
+    }
+
+    #[test]
+    fn test_callback_released_when_replicator_restart_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_flags(&dir.path().join("repl.cblite2"), DatabaseFlags::CREATE)
+            .unwrap();
+
+        let context = Arc::new(());
+        let captured = Arc::clone(&context);
+        let params = ReplicatorParameters::default()
+            .with_validation_func(|_: C4CollectionSpec, _, _, _, _| true)
+            .with_state_changed_callback(move |_| {
+                let _ = &captured;
+            });
+        let repl = Replicator::new(&db, "ws://localhost:4984/db", params).unwrap();
+        assert_eq!(Arc::strong_count(&context), 2);
+        assert!(repl
+            .restart(&db, "not-a-url", &ReplicatorAuthentication::None, false)
+            .is_err());
         assert_eq!(Arc::strong_count(&context), 1);
     }
 }

@@ -326,11 +326,14 @@ def run_tests_that_require_server(
     my_env["SG_PASS"] = "password"
     my_env["SG_USER"] = "sguser"
     my_env["SG_URL"] = "ws://localhost:4884/scratch-30/"
-    for test_name in (
+    test_names = [
         "test_replication_round_trip",
         "test_double_replicator_restart",
         "test_wrong_sync_packets_order",
-    ):
+    ]
+    if my_env.get("SG_COLLECTIONS_URL"):
+        test_names.append("test_replication_collections_mixed_modes")
+    for test_name in test_names:
         if use_llvm_cov:
             # Match the Rust run's package selection so both runs use the same
             # instrumented binaries and LLVM can merge their profiles.
@@ -378,6 +381,11 @@ def parse_options(options: list[str]) -> tuple[set[str], bool, bool]:
         metavar="PATH",
         help="Set SG_TEST_LOG for child test processes",
     )
+    parser.add_argument(
+        "--sg-collections-url",
+        metavar="URL",
+        help="Run named-collection replication tests against this Gateway URL",
+    )
     args = parser.parse_args(options)
     tests = {args.selected_test} if args.selected_test is not None else {CPP_TESTS, RUST_TESTS}
     if args.use_llvm_cov and args.use_valgrind:
@@ -393,6 +401,8 @@ def parse_options(options: list[str]) -> tuple[set[str], bool, bool]:
         os.environ["SG_TEST_DOCUMENT_COUNT"] = str(args.sg_test_document_count)
     if args.sg_test_log is not None:
         os.environ["SG_TEST_LOG"] = args.sg_test_log
+    if args.sg_collections_url is not None:
+        os.environ["SG_COLLECTIONS_URL"] = args.sg_collections_url
     return tests, args.use_valgrind, args.use_llvm_cov
 
 

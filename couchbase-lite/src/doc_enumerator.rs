@@ -1,8 +1,9 @@
 use crate::{
+    collection::{Collection, CollectionHandle},
     document::{C4DocumentOwner, Document},
     error::{c4error_init, Error, Result},
     ffi::{
-        c4db_enumerateAllDocs, c4enum_free, c4enum_getDocument, c4enum_getDocumentInfo,
+        c4coll_enumerateAllDocs, c4enum_free, c4enum_getDocument, c4enum_getDocumentInfo,
         c4enum_next, C4DocEnumerator, C4DocumentInfo, C4EnumeratorFlags, C4EnumeratorOptions,
     },
     Database,
@@ -12,7 +13,8 @@ use fallible_streaming_iterator::FallibleStreamingIterator;
 use std::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull, str};
 
 pub struct DocEnumerator<'a> {
-    _db: &'a Database,
+    database_borrow: PhantomData<&'a Database>,
+    collection: CollectionHandle,
     reach_end: bool,
     inner: NonNull<C4DocEnumerator>,
 }
@@ -47,18 +49,30 @@ impl<'a> DocEnumerator<'a> {
         db: &'a Database,
         flags: DocEnumeratorFlags,
     ) -> Result<DocEnumerator<'a>> {
-        let mut c4err = c4error_init();
+        let collection = db
+            .default_collection()?
+            .ok_or_else(|| Error::LogicError("Default collection was deleted".into()))?;
+        Self::from_collection(&collection, flags)
+    }
+
+    pub(crate) fn from_collection(
+        collection: &Collection<'a>,
+        flags: DocEnumeratorFlags,
+    ) -> Result<Self> {
+        collection.handle.check_valid()?;
         let opts = C4EnumeratorOptions {
             flags: C4EnumeratorFlags(flags.bits()),
         };
-        let enum_ptr = unsafe { c4db_enumerateAllDocs(db.inner.0.as_ptr(), &opts, &mut c4err) };
-        NonNull::new(enum_ptr)
-            .map(|inner| DocEnumerator {
-                _db: db,
-                inner,
-                reach_end: false,
-            })
-            .ok_or_else(|| c4err.into())
+        let mut err = c4error_init();
+        let ptr =
+            unsafe { c4coll_enumerateAllDocs(collection.handle.inner.as_ptr(), &opts, &mut err) };
+        let inner = NonNull::new(ptr).ok_or_else(|| Error::from(err))?;
+        Ok(Self {
+            database_borrow: PhantomData,
+            collection: collection.handle.clone(),
+            inner,
+            reach_end: false,
+        })
     }
 
     #[inline]
@@ -81,7 +95,7 @@ impl<'a> DocEnumerator<'a> {
                 err
             })?;
         let id: String = c4doc.id()?.into();
-        Ok(Document::new_internal(c4doc, id, self._db))
+        Ok(Document::new_in_collection(c4doc, id, &self.collection))
     }
 }
 

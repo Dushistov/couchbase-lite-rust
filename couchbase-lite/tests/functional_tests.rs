@@ -3,6 +3,429 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, str, time::Instant};
 use tempfile::tempdir;
 
+#[test]
+fn test_collection_lookup_distinguishes_missing_from_native_error() {
+    let dir = tempdir().unwrap();
+    let db = Database::open_with_flags(
+        &dir.path().join("collection-lookup.cblite2"),
+        DatabaseFlags::CREATE,
+    )
+    .unwrap();
+
+    let missing = CollectionSpec::new_with_default_scope("missing");
+    assert!(db.collection(&missing).unwrap().is_none());
+
+    let invalid = CollectionSpec::new_with_default_scope("");
+    match db.collection(&invalid) {
+        Err(Error::C4Error(err)) => {
+            assert_eq!(err.domain, ffi::C4ErrorDomain::LiteCoreDomain);
+            assert_eq!(err.code, ffi::C4ErrorCode::kC4ErrorInvalidParameter.0);
+        }
+        _ => panic!("expected a native invalid-parameter error"),
+    }
+}
+
+#[test]
+fn test_collection_default_scope_constructor_shares_document_and_observer_identity() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open_with_flags(
+        &dir.path().join("scope-alias.cblite2"),
+        DatabaseFlags::CREATE,
+    )
+    .unwrap();
+    let implicit = CollectionSpec::new_with_default_scope("info");
+    let explicit = CollectionSpec::new(DEFAULT_SCOPE_ID, "info");
+    db.create_collection(&implicit).unwrap();
+    db.register_collection_observer(&implicit, || {}).unwrap();
+
+    let mut doc = Document::new_with_id("shared", &HashMap::from([("value", 1)])).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.collection(&implicit).unwrap().save(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+    let event = db.observed_collection_changes(&explicit).next().unwrap();
+    assert_eq!(event.collection_spec(), &explicit);
+    assert_eq!(event.doc_id().unwrap(), "shared");
+    assert_eq!(doc.collection_spec(), Some(&explicit));
+
+    doc.update_body(&HashMap::from([("value", 2)])).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.collection(&explicit).unwrap().save(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+    let loaded = db
+        .collection(&explicit)
+        .unwrap()
+        .unwrap()
+        .get_existing("shared")
+        .unwrap();
+    assert_eq!(loaded.collection_spec(), Some(&implicit));
+    assert_eq!(
+        loaded.decode_body::<HashMap<String, i32>>().unwrap()["value"],
+        2
+    );
+    let event = db.observed_collection_changes(&implicit).next().unwrap();
+    assert_eq!(event.collection_spec(), &explicit);
+
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.collection(&explicit).unwrap().delete(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+    db.delete_collection(&explicit).unwrap();
+    assert!(db.observed_changes().next().is_none());
+    assert!(db.collection(&implicit).unwrap().is_none());
+}
+
+#[test]
+fn test_collection_identity_transactions_and_lifecycle() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("collections.cblite2");
+    let mut db = Database::open_with_flags(&path, DatabaseFlags::CREATE).unwrap();
+    let default = CollectionSpec::default();
+    let info = CollectionSpec::new_with_default_scope("info");
+    assert!(db.collection(&info).unwrap().is_none());
+    db.create_collection(&info).unwrap();
+    assert!(db
+        .scope_names()
+        .unwrap()
+        .any(|name| name == DEFAULT_SCOPE_ID)
+        .unwrap());
+    assert!(db
+        .collection_names(DEFAULT_SCOPE_ID)
+        .unwrap()
+        .any(|name| name == "info")
+        .unwrap());
+
+    let mut user_doc = Document::new_with_id(
+        "same",
+        &Foo {
+            i: 1,
+            s: "user".into(),
+        },
+    )
+    .unwrap();
+    let mut info_doc = Document::new_with_id(
+        "same",
+        &Foo {
+            i: 2,
+            s: "info".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(info_doc.collection_spec(), None);
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.save(&mut user_doc).unwrap();
+        tx.collection(&info).unwrap().save(&mut info_doc).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(user_doc.collection_spec(), Some(&default));
+    assert_eq!(info_doc.collection_spec(), Some(&info));
+    assert_eq!(db.document_count(), 1);
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .document_count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.get_existing("same")
+            .unwrap()
+            .decode_body::<Foo>()
+            .unwrap()
+            .i,
+        1
+    );
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_existing("same")
+            .unwrap()
+            .decode_body::<Foo>()
+            .unwrap()
+            .i,
+        2
+    );
+
+    let mut enumerator = db
+        .collection(&info)
+        .unwrap()
+        .unwrap()
+        .enumerate_all_docs(DocEnumeratorFlags::default())
+        .unwrap();
+    assert_eq!(
+        enumerator
+            .next()
+            .unwrap()
+            .unwrap()
+            .get_doc()
+            .unwrap()
+            .collection_spec(),
+        Some(&info)
+    );
+    assert!(enumerator.next().unwrap().is_none());
+    drop(enumerator);
+
+    {
+        let mut tx = db.transaction().unwrap();
+        assert!(tx
+            .collection(&default)
+            .unwrap()
+            .save(&mut info_doc)
+            .is_err());
+        assert!(tx.collection(&info).unwrap().save(&mut user_doc).is_err());
+        info_doc
+            .update_body(&Foo {
+                i: 3,
+                s: "updated".into(),
+            })
+            .unwrap();
+        tx.collection(&info).unwrap().save(&mut info_doc).unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_existing("same")
+            .unwrap()
+            .decode_body::<Foo>()
+            .unwrap()
+            .i,
+        3
+    );
+
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.delete(&mut user_doc).unwrap();
+        tx.collection(&info).unwrap().delete(&mut info_doc).unwrap();
+    }
+    assert_eq!(db.document_count(), 1);
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .document_count()
+            .unwrap(),
+        1
+    );
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.collection(&info).unwrap().purge_by_id("same").unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(db.document_count(), 1);
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .document_count()
+            .unwrap(),
+        0
+    );
+
+    db.delete_collection(&info).unwrap();
+    assert!(db.collection(&info).unwrap().is_none());
+    db.create_collection(&info).unwrap();
+    assert!(db
+        .transaction()
+        .unwrap()
+        .collection(&info)
+        .unwrap()
+        .save(&mut info_doc)
+        .is_err());
+    db.create_index("default_s", "[[\".s\"]]", IndexType::ValueIndex, None)
+        .unwrap();
+    drop((user_doc, info_doc));
+    drop(db);
+    let reopened = Database::open_with_flags(&path, DatabaseFlags::empty()).unwrap();
+    assert_eq!(reopened.document_count(), 1);
+    assert_eq!(
+        reopened
+            .default_collection()
+            .unwrap()
+            .unwrap()
+            .document_count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(reopened.get_indexes().unwrap().count().unwrap(), 1);
+    assert_eq!(
+        reopened
+            .default_collection()
+            .unwrap()
+            .unwrap()
+            .get_indexes()
+            .unwrap()
+            .count()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .default_collection()
+            .unwrap()
+            .unwrap()
+            .get_existing("same")
+            .unwrap()
+            .decode_body::<Foo>()
+            .unwrap()
+            .i,
+        reopened
+            .get_existing("same")
+            .unwrap()
+            .decode_body::<Foo>()
+            .unwrap()
+            .i
+    );
+    let query = reopened
+        .n1ql_query("SELECT s FROM _default WHERE s = 'user'")
+        .unwrap();
+    assert!(query.run().unwrap().next().unwrap().is_some());
+}
+
+#[test]
+fn test_collection_indexes_queries_and_observers() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open_with_flags(
+        &dir.path().join("collections.cblite2"),
+        DatabaseFlags::CREATE,
+    )
+    .unwrap();
+    let info = CollectionSpec::new_with_default_scope("info");
+    db.create_collection(&info).unwrap();
+    db.create_index_in_collection(
+        &info,
+        "value_idx",
+        "[[\".i\"]]",
+        IndexType::ValueIndex,
+        None,
+    )
+    .unwrap();
+    assert_eq!(db.get_indexes().unwrap().count().unwrap(), 0);
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_indexes()
+            .unwrap()
+            .count()
+            .unwrap(),
+        1
+    );
+    db.register_observer(|| {}).unwrap();
+    db.register_collection_observer(&info, || {}).unwrap();
+    let mut doc = Document::new_with_id(
+        "event",
+        &Foo {
+            i: 9,
+            s: "info".into(),
+        },
+    )
+    .unwrap();
+    let mut default_doc = Document::new_with_id(
+        "default-event",
+        &Foo {
+            i: 8,
+            s: "default".into(),
+        },
+    )
+    .unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.save(&mut default_doc).unwrap();
+        tx.collection(&info).unwrap().save(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+    let default_event = db.observed_changes().next().unwrap();
+    assert_eq!(default_event.collection_spec(), &CollectionSpec::default());
+    assert_eq!(default_event.doc_id().unwrap(), "default-event");
+    assert!(db.observed_changes().next().is_none());
+    let event = db.observed_collection_changes(&info).next().unwrap();
+    assert_eq!(event.collection_spec(), &info);
+    assert_eq!(event.doc_id().unwrap(), "event");
+    let query = db.n1ql_query("SELECT i.i FROM _default.info AS i").unwrap();
+    let mut rows = query.run().unwrap();
+    assert_eq!(
+        rows.next()
+            .unwrap()
+            .unwrap()
+            .get_raw_checked(0)
+            .unwrap()
+            .as_i32()
+            .unwrap(),
+        9
+    );
+    assert!(rows.next().unwrap().is_none());
+    drop(rows);
+    drop(query);
+    let query = db
+        .query(r#"{"WHAT":[[".i.i"]],"FROM":[{"SCOPE":"_default","COLLECTION":"info","AS":"i"}]}"#)
+        .unwrap();
+    let mut rows = query.run().unwrap();
+    assert_eq!(
+        rows.next()
+            .unwrap()
+            .unwrap()
+            .get_raw_checked(0)
+            .unwrap()
+            .as_i32()
+            .unwrap(),
+        9
+    );
+    assert!(rows.next().unwrap().is_none());
+    drop(rows);
+    drop(query);
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.collection(&info).unwrap().delete(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+    let event = db.observed_collection_changes(&info).next().unwrap();
+    assert_eq!(event.collection_spec(), &info);
+    assert_ne!(
+        event.revision_flags() & ffi::C4RevisionFlags::kRevDeleted,
+        ffi::C4RevisionFlags(0)
+    );
+    db.clear_observers();
+    assert!(db.observed_changes().next().is_none());
+    db.delete_index_in_collection(&info, "value_idx").unwrap();
+    assert_eq!(
+        db.collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_indexes()
+            .unwrap()
+            .count()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn test_default_collection_deletion_follows_native_policy() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open_with_flags(
+        &dir.path().join("deleted-default.cblite2"),
+        DatabaseFlags::CREATE,
+    )
+    .unwrap();
+    assert!(db.delete_collection(&CollectionSpec::default()).is_err());
+    assert!(db.default_collection().unwrap().is_some());
+    assert!(db.get_existing("missing").is_err());
+    let mut doc = Document::new_with_id("new", &HashMap::from([("value", 1)])).unwrap();
+    let mut tx = db.transaction().unwrap();
+    tx.save(&mut doc).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(db.document_count(), 1);
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "type")]
 struct Foo {

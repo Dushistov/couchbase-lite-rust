@@ -1,4 +1,5 @@
 use crate::{
+    collection::{CollectionHandle, CollectionSpec},
     document::C4DocumentOwner,
     error::{c4error_init, Error, Result},
     ffi::{
@@ -15,15 +16,60 @@ pub fn resolve_conflict(db: &mut Database, doc_id: &str) -> Result<()> {
     resolve_conflict_with(db, doc_id, default_resolve_conflict)
 }
 
+/// Resolves a conflict in the selected collection
+pub fn resolve_conflict_in_collection(
+    db: &mut Database,
+    spec: &CollectionSpec,
+    doc_id: &str,
+) -> Result<()> {
+    let handle = db
+        .collection(spec)?
+        .ok_or_else(|| {
+            Error::LogicError(
+                format!("Collection {}.{} does not exist", spec.scope(), spec.name()).into(),
+            )
+        })?
+        .handle;
+    resolve_conflict_with_collection(db, &handle, doc_id, |db, handle, id, doc| {
+        default_resolve_conflict_in_collection(db, handle, id, doc)
+    })
+}
+
+fn get_optional(handle: &CollectionHandle, doc_id: &str) -> Result<Option<C4DocumentOwner>> {
+    match handle.get_doc(doc_id, C4DocContentLevel::kDocGetAll) {
+        Ok(doc) => Ok(Some(doc)),
+        Err(Error::C4Error(err))
+            if err.domain == C4ErrorDomain::LiteCoreDomain
+                && err.code == C4ErrorCode::kC4ErrorNotFound.0 =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn resolve_conflict_with(
     db: &mut Database,
     doc_id: &str,
     mut resolve: impl FnMut(&mut Database, &str, &C4DocumentOwner) -> Result<()>,
 ) -> Result<()> {
+    let handle = db
+        .default_collection()?
+        .ok_or_else(|| Error::LogicError("Default collection was deleted".into()))?
+        .handle;
+    resolve_conflict_with_collection(db, &handle, doc_id, |db, _, id, doc| resolve(db, id, doc))
+}
+
+fn resolve_conflict_with_collection(
+    db: &mut Database,
+    handle: &CollectionHandle,
+    doc_id: &str,
+    mut resolve: impl FnMut(&mut Database, &CollectionHandle, &str, &C4DocumentOwner) -> Result<()>,
+) -> Result<()> {
     const MAX_ATTEMPTS: u8 = 10;
     let mut attempt = 0;
     loop {
-        let doc = match db.do_internal_get_opt(doc_id, true, C4DocContentLevel::kDocGetAll)? {
+        let doc = match get_optional(handle, doc_id)? {
             Some(x) => x,
             None => {
                 info!("doc {doc_id} no longer exists, no conflict to resolve");
@@ -36,7 +82,7 @@ fn resolve_conflict_with(
             info!("conflict in doc {doc_id} already resolved, nothing to do");
             return Ok(());
         }
-        match resolve(db, doc_id, &doc) {
+        match resolve(db, handle, doc_id, &doc) {
             Ok(()) => return Ok(()),
             Err(Error::C4Error(err))
                 if err.domain == C4ErrorDomain::LiteCoreDomain
@@ -61,6 +107,19 @@ fn default_resolve_conflict(
     doc_id: &str,
     conflict: &C4DocumentOwner,
 ) -> Result<()> {
+    let handle = db
+        .default_collection()?
+        .ok_or_else(|| Error::LogicError("Default collection was deleted".into()))?
+        .handle;
+    default_resolve_conflict_in_collection(db, &handle, doc_id, conflict)
+}
+
+fn default_resolve_conflict_in_collection(
+    db: &mut Database,
+    handle: &CollectionHandle,
+    doc_id: &str,
+    conflict: &C4DocumentOwner,
+) -> Result<()> {
     let remote_doc = if (conflict.selected_revision().flags & C4RevisionFlags::kRevDeleted)
         != C4RevisionFlags(0)
     {
@@ -68,8 +127,7 @@ fn default_resolve_conflict(
     } else {
         Some(conflict)
     };
-    let local_doc = db
-        .do_internal_get_opt(doc_id, true, C4DocContentLevel::kDocGetAll)?
+    let local_doc = get_optional(handle, doc_id)?
         .map(|doc| {
             if (doc.selected_revision().flags & C4RevisionFlags::kRevDeleted) != C4RevisionFlags(0)
             {
@@ -216,8 +274,13 @@ mod tests {
         }
     }
 
+    enum PutTarget {
+        Database(*mut C4Database),
+        Collection(*mut C4Collection),
+    }
+
     fn put_revision(
-        db: *mut C4Database,
+        target: PutTarget,
         history: &[C4String],
         body: FLSlice,
         flags: C4RevisionFlags,
@@ -240,9 +303,94 @@ mod tests {
             deltaSourceRevID: FLSlice::default(),
         };
         let mut error = c4error_init();
-        let doc = unsafe { c4doc_put(db, &request, ptr::null_mut(), &mut error) };
+        let doc = unsafe {
+            match target {
+                PutTarget::Database(db) => c4doc_put(db, &request, ptr::null_mut(), &mut error),
+                PutTarget::Collection(collection) => {
+                    c4coll_putDoc(collection, &request, ptr::null_mut(), &mut error)
+                }
+            }
+        };
         assert!(!doc.is_null(), "put failed: {:?}", Error::C4Error(error));
         unsafe { c4doc_release(doc) };
+    }
+
+    #[test]
+    fn test_resolve_named_collection_without_touching_same_default_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            Database::open_with_flags(&dir.path().join("conflicts.cblite2"), DatabaseFlags::CREATE)
+                .unwrap();
+        let info = CollectionSpec::new_with_default_scope("info");
+        let collection = db.create_collection(&info).unwrap().handle.inner.as_ptr();
+        {
+            let transaction = db.transaction().unwrap();
+            let raw_db = transaction.inner.0.as_ptr();
+            let local = encode_body(raw_db, r#"{"value":"local"}"#);
+            let remote = encode_body(raw_db, r#"{"value":"remote"}"#);
+            let local_history = &["3-cccc".into(), "2-aaaa".into(), "1-aaaa".into()];
+            let remote_history = &["2-bbbb".into(), "1-aaaa".into()];
+            put_revision(
+                PutTarget::Database(raw_db),
+                local_history,
+                local.as_fl_slice(),
+                C4RevisionFlags(0),
+                false,
+            );
+            put_revision(
+                PutTarget::Database(raw_db),
+                remote_history,
+                remote.as_fl_slice(),
+                C4RevisionFlags::kRevKeepBody,
+                true,
+            );
+            put_revision(
+                PutTarget::Collection(collection),
+                local_history,
+                local.as_fl_slice(),
+                C4RevisionFlags(0),
+                false,
+            );
+            put_revision(
+                PutTarget::Collection(collection),
+                remote_history,
+                remote.as_fl_slice(),
+                C4RevisionFlags::kRevKeepBody,
+                true,
+            );
+            transaction.commit().unwrap();
+        }
+        assert!(db
+            .get_existing("conflict")
+            .unwrap()
+            .flags()
+            .unwrap()
+            .contains(DocumentFlags::CONFLICTED));
+        assert!(db
+            .collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_existing("conflict")
+            .unwrap()
+            .flags()
+            .unwrap()
+            .contains(DocumentFlags::CONFLICTED));
+        resolve_conflict_in_collection(&mut db, &info, "conflict").unwrap();
+        assert!(!db
+            .collection(&info)
+            .unwrap()
+            .unwrap()
+            .get_existing("conflict")
+            .unwrap()
+            .flags()
+            .unwrap()
+            .contains(DocumentFlags::CONFLICTED));
+        assert!(db
+            .get_existing("conflict")
+            .unwrap()
+            .flags()
+            .unwrap()
+            .contains(DocumentFlags::CONFLICTED));
     }
 
     fn live_conflict() -> (tempfile::TempDir, Database) {
@@ -255,14 +403,14 @@ mod tests {
             let local_body = encode_body(raw_db, r#"{"value":"local"}"#);
             let remote_body = encode_body(raw_db, r#"{"value":"remote"}"#);
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["3-cccc".into(), "2-aaaa".into(), "1-aaaa".into()],
                 local_body.as_fl_slice(),
                 C4RevisionFlags(0),
                 false,
             );
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["2-bbbb".into(), "1-aaaa".into()],
                 remote_body.as_fl_slice(),
                 C4RevisionFlags::kRevKeepBody,
@@ -348,14 +496,14 @@ mod tests {
             let deleted_body = encode_body(raw_db, "{}");
             let remote_body = encode_body(raw_db, r#"{"value":"remote"}"#);
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["3-cccc".into(), "2-aaaa".into(), "1-aaaa".into()],
                 deleted_body.as_fl_slice(),
                 C4RevisionFlags::kRevDeleted,
                 false,
             );
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["2-bbbb".into(), "1-aaaa".into()],
                 remote_body.as_fl_slice(),
                 C4RevisionFlags::kRevKeepBody,
@@ -416,14 +564,14 @@ mod tests {
             );
             let remote_body = encode_body(raw_db, r#"{"value":"remote"}"#);
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["3-cccc".into(), "2-aaaa".into(), "1-aaaa".into()],
                 local_body.as_fl_slice(),
                 C4RevisionFlags::kRevHasAttachments,
                 false,
             );
             put_revision(
-                raw_db,
+                PutTarget::Database(raw_db),
                 &["2-bbbb".into(), "1-aaaa".into()],
                 remote_body.as_fl_slice(),
                 C4RevisionFlags::kRevKeepBody,

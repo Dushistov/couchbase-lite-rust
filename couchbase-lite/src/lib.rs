@@ -42,6 +42,7 @@
 //! }
 //! ```
 
+mod collection;
 mod conflict_resolver;
 mod database;
 mod doc_enumerator;
@@ -56,7 +57,8 @@ mod transaction;
 mod value;
 
 pub use crate::{
-    conflict_resolver::resolve_conflict,
+    collection::{Collection, CollectionSpec, DEFAULT_COLLECTION_NAME, DEFAULT_SCOPE_ID},
+    conflict_resolver::{resolve_conflict, resolve_conflict_in_collection},
     database::{Database, DatabaseConfig, DatabaseFlags},
     doc_enumerator::{DocEnumeratorFlags, DocumentInfo},
     document::{Document, DocumentFlags},
@@ -64,8 +66,11 @@ pub use crate::{
     fallible_streaming_iterator::FallibleStreamingIterator,
     index::IndexType,
     query::Query,
-    replicator::{Replicator, ReplicatorAuthentication, ReplicatorParameters, ReplicatorState},
-    transaction::Transaction,
+    replicator::{
+        ReplicationCollection, Replicator, ReplicatorAuthentication, ReplicatorParameters,
+        ReplicatorState,
+    },
+    transaction::{Transaction, TransactionCollection},
     value::{ValueRef, ValueRefArray},
 };
 pub use couchbase_lite_core_sys as ffi;

@@ -6,11 +6,12 @@ use crate::{
     ffi::{
         _FLArray, c4coll_createIndex, c4coll_deleteIndex, c4db_collectionNames,
         c4db_createCollection, c4db_deleteCollection, c4db_getCollection, c4db_getDocumentCount,
-        c4db_getName, c4db_getSharedFleeceEncoder, c4db_getUUIDs, c4db_openNamed, c4db_release,
-        c4db_retain, c4db_scopeNames, C4Database, C4DatabaseConfig2, C4DatabaseFlags,
+        c4db_getName, c4db_getSharedFleeceEncoder, c4db_getUUIDs, c4db_maintenance, c4db_openNamed,
+        c4db_release, c4db_retain, c4db_scopeNames, C4Database, C4DatabaseConfig2, C4DatabaseFlags,
         C4EncryptionAlgorithm, C4EncryptionKey, C4Error, C4ErrorCode, C4ErrorDomain,
-        C4IndexOptions, C4IndexType, FLArray_Count, FLArray_Get, FLArray_Release, FLMutableArray,
-        FLString, FLValueType, FLValue_AsString, FLValue_GetType, C4UUID,
+        C4IndexOptions, C4IndexType, C4MaintenanceType, FLArray_Count, FLArray_Get,
+        FLArray_Release, FLMutableArray, FLString, FLValueType, FLValue_AsString, FLValue_GetType,
+        C4UUID,
     },
     index::{IndexInfo, IndexOptions, IndexType},
     log_reroute::c4log_to_log_init,
@@ -52,6 +53,33 @@ bitflags! {
         const NO_UPGRADE = C4DatabaseFlags::kC4DB_NoUpgrade.0;
         /// Disable database/collection observers, for slightly faster writes
         const NON_OBSERVABLE = C4DatabaseFlags::kC4DB_NonObservable.0;
+    }
+}
+
+/// A maintenance operation to perform on a database
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaintenanceType {
+    /// Reclaim unused database pages and delete unreferenced blobs
+    Compact,
+    /// Rebuild database indexes
+    Reindex,
+    /// Check the database for corruption
+    IntegrityCheck,
+    /// Quickly update statistics used to optimize queries
+    QuickOptimize,
+    /// Fully scan indexes to update statistics used to optimize queries
+    FullOptimize,
+}
+
+impl From<MaintenanceType> for C4MaintenanceType {
+    fn from(value: MaintenanceType) -> Self {
+        match value {
+            MaintenanceType::Compact => Self::kC4Compact,
+            MaintenanceType::Reindex => Self::kC4Reindex,
+            MaintenanceType::IntegrityCheck => Self::kC4IntegrityCheck,
+            MaintenanceType::QuickOptimize => Self::kC4QuickOptimize,
+            MaintenanceType::FullOptimize => Self::kC4FullOptimize,
+        }
     }
 }
 
@@ -302,6 +330,17 @@ impl Database {
     pub fn document_count(&self) -> u64 {
         unsafe { c4db_getDocumentCount(self.inner.0.as_ptr()) }
     }
+
+    /// Performs the selected maintenance operation on this database
+    pub fn maintenance(&mut self, operation: MaintenanceType) -> Result<()> {
+        let mut err = c4error_init();
+        if unsafe { c4db_maintenance(self.inner.0.as_ptr(), operation.into(), &mut err) } {
+            Ok(())
+        } else {
+            Err(err.into())
+        }
+    }
+
     /// Return existing document from database
     #[inline]
     pub fn get_existing(&self, doc_id: &str) -> Result<Document> {

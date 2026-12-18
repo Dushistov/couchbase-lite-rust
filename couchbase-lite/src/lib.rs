@@ -59,7 +59,7 @@ mod value;
 pub use crate::{
     collection::{Collection, CollectionSpec, DEFAULT_COLLECTION_NAME, DEFAULT_SCOPE_ID},
     conflict_resolver::{resolve_conflict, resolve_conflict_in_collection},
-    database::{Database, DatabaseConfig, DatabaseFlags},
+    database::{Database, DatabaseConfig, DatabaseFlags, MaintenanceType},
     doc_enumerator::{DocEnumeratorFlags, DocumentInfo},
     document::{Document, DocumentFlags},
     error::Error,

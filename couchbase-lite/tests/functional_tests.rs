@@ -4,6 +4,39 @@ use std::{collections::HashMap, fs, str, time::Instant};
 use tempfile::tempdir;
 
 #[test]
+fn test_database_maintenance() {
+    let dir = tempdir().unwrap();
+    let mut db = Database::open_with_flags(
+        &dir.path().join("maintenance.cblite2"),
+        DatabaseFlags::CREATE,
+    )
+    .unwrap();
+    let mut doc = Document::new_with_id("kept", &HashMap::from([("value", 1)])).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.save(&mut doc).unwrap();
+        tx.commit().unwrap();
+    }
+
+    for operation in [
+        MaintenanceType::Compact,
+        MaintenanceType::Reindex,
+        MaintenanceType::IntegrityCheck,
+        MaintenanceType::QuickOptimize,
+        MaintenanceType::FullOptimize,
+    ] {
+        db.maintenance(operation).unwrap();
+    }
+
+    assert_eq!(db.document_count(), 1);
+    let loaded = db.get_existing("kept").unwrap();
+    assert_eq!(
+        loaded.decode_body::<HashMap<String, i32>>().unwrap()["value"],
+        1
+    );
+}
+
+#[test]
 fn test_collection_lookup_distinguishes_missing_from_native_error() {
     let dir = tempdir().unwrap();
     let db = Database::open_with_flags(

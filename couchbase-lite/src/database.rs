@@ -1,14 +1,18 @@
 use crate::{
+    collection::{Collection, CollectionHandle, CollectionSpec},
     doc_enumerator::{DocEnumerator, DocEnumeratorFlags},
-    document::{C4DocumentOwner, Document},
+    document::Document,
     error::{c4error_init, Error, Result},
     ffi::{
-        c4db_createIndex, c4db_getDoc, c4db_getDocumentCount, c4db_getIndexesInfo, c4db_getName,
-        c4db_getSharedFleeceEncoder, c4db_getUUIDs, c4db_openNamed, c4db_release, c4db_retain,
-        C4Database, C4DatabaseConfig2, C4DatabaseFlags, C4DocContentLevel, C4EncryptionAlgorithm,
-        C4EncryptionKey, C4ErrorCode, C4ErrorDomain, C4IndexOptions, C4IndexType, C4UUID,
+        _FLArray, c4coll_createIndex, c4coll_deleteIndex, c4db_collectionNames,
+        c4db_createCollection, c4db_deleteCollection, c4db_getCollection, c4db_getDocumentCount,
+        c4db_getName, c4db_getSharedFleeceEncoder, c4db_getUUIDs, c4db_openNamed, c4db_release,
+        c4db_retain, c4db_scopeNames, C4Database, C4DatabaseConfig2, C4DatabaseFlags,
+        C4EncryptionAlgorithm, C4EncryptionKey, C4Error, C4ErrorCode, C4ErrorDomain,
+        C4IndexOptions, C4IndexType, FLArray_Count, FLArray_Get, FLArray_Release, FLMutableArray,
+        FLString, FLValueType, FLValue_AsString, FLValue_GetType, C4UUID,
     },
-    index::{DbIndexesListIterator, IndexInfo, IndexOptions, IndexType},
+    index::{IndexInfo, IndexOptions, IndexType},
     log_reroute::c4log_to_log_init,
     observer::{DatabaseObserver, ObserverdChangesIter},
     query::Query,
@@ -84,6 +88,69 @@ pub struct Database {
     pub(crate) db_observers: Vec<DatabaseObserver>,
 }
 
+/// Streams scope or collection names from a LiteCore-owned array
+struct NameIter {
+    names: NonNull<_FLArray>,
+    next: u32,
+    current: Option<FLString>,
+}
+
+impl NameIter {
+    fn new(names: FLMutableArray, err: C4Error) -> Result<Self> {
+        let names = NonNull::new(names).ok_or_else(|| Error::from(err))?;
+        Ok(Self {
+            names,
+            next: 0,
+            current: None,
+        })
+    }
+
+    fn len(&self) -> u32 {
+        unsafe { FLArray_Count(self.names.as_ptr()) }
+    }
+}
+
+impl Drop for NameIter {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { FLArray_Release(self.names.as_ptr()) };
+    }
+}
+
+impl FallibleStreamingIterator for NameIter {
+    type Item = str;
+    type Error = Error;
+
+    fn advance(&mut self) -> Result<()> {
+        self.current = None;
+        if self.next < self.len() {
+            let value = unsafe { FLArray_Get(self.names.as_ptr(), self.next) };
+            if unsafe { FLValue_GetType(value) } != FLValueType::kFLString {
+                return Err(Error::LogicError(
+                    "name list contains a non-string value".into(),
+                ));
+            }
+            let name = unsafe { FLValue_AsString(value) };
+            unsafe { name.as_str_unchecked() }.map_err(|_| Error::InvalidUtf8)?;
+            self.current = Some(name);
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    fn get(&self) -> Option<&str> {
+        // SAFETY: advance validated this string, and the iterator owns the unchanged array
+        self.current
+            .map(|name| unsafe { std::str::from_utf8_unchecked(name.as_bytes_unchecked()) })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = (self.len() - self.next) as usize;
+        (remaining, Some(remaining))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DbInner(pub NonNull<C4Database>);
 /// According to
@@ -114,6 +181,80 @@ impl Drop for Database {
 }
 
 impl Database {
+    /// Returns the default collection, or `None` if it was deleted
+    #[inline]
+    pub fn default_collection(&self) -> Result<Option<Collection<'_>>> {
+        self.collection(&CollectionSpec::default())
+    }
+
+    /// Looks up a collection without creating it.
+    /// Returns `None` when it does not exist and propagates other native errors.
+    pub fn collection(&self, spec: &CollectionSpec) -> Result<Option<Collection<'_>>> {
+        let mut err = c4error_init();
+        let ptr = unsafe { c4db_getCollection(self.inner.0.as_ptr(), spec.native(), &mut err) };
+        let ptr = match NonNull::new(ptr) {
+            Some(ptr) => ptr,
+            None if err.code == 0
+                || (err.domain == C4ErrorDomain::LiteCoreDomain
+                    && err.code == C4ErrorCode::kC4ErrorNotFound.0) =>
+            {
+                return Ok(None);
+            }
+            None => return Err(err.into()),
+        };
+        Ok(Some(Collection::new(
+            self,
+            CollectionHandle::new(ptr, self, spec.clone()),
+        )))
+    }
+
+    /// Creates a collection, or returns the existing one
+    pub fn create_collection(&mut self, spec: &CollectionSpec) -> Result<Collection<'_>> {
+        let mut err = c4error_init();
+        let ptr = unsafe { c4db_createCollection(self.inner.0.as_ptr(), spec.native(), &mut err) };
+        let ptr = NonNull::new(ptr).ok_or_else(|| Error::from(err))?;
+        let handle = CollectionHandle::new(ptr, self, spec.clone());
+        Ok(Collection::new(self, handle))
+    }
+
+    pub fn delete_collection(&mut self, spec: &CollectionSpec) -> Result<()> {
+        let mut err = c4error_init();
+        if !unsafe { c4db_deleteCollection(self.inner.0.as_ptr(), spec.native(), &mut err) } {
+            return Err(err.into());
+        }
+        let removed: HashSet<usize> = self
+            .db_observers
+            .iter()
+            .filter(|obs| &obs.collection.spec == spec)
+            .map(|obs| obs.inner.as_ptr().addr())
+            .collect();
+        self.db_observers.retain(|obs| &obs.collection.spec != spec);
+        self.db_events
+            .lock()
+            .expect("db_events lock failed")
+            .retain(|event| !removed.contains(event));
+        Ok(())
+    }
+
+    /// Returns a streaming iterator over scope names in creation order.
+    /// Names borrow from the iterator and are valid until it advances.
+    pub fn scope_names(&self) -> Result<impl FallibleStreamingIterator<Item = str, Error = Error>> {
+        let mut err = c4error_init();
+        let names = unsafe { c4db_scopeNames(self.inner.0.as_ptr(), &mut err) };
+        NameIter::new(names, err)
+    }
+
+    /// Returns a streaming iterator over collection names in creation order.
+    /// Names borrow from the iterator and are valid until it advances.
+    pub fn collection_names(
+        &self,
+        scope: &str,
+    ) -> Result<impl FallibleStreamingIterator<Item = str, Error = Error>> {
+        let mut err = c4error_init();
+        let names = unsafe { c4db_collectionNames(self.inner.0.as_ptr(), scope.into(), &mut err) };
+        NameIter::new(names, err)
+    }
+
     pub fn open_named(name: &str, cfg: DatabaseConfig) -> Result<Self> {
         DB_LOG_HANDLER.call_once(|| {
             debug!("init couchbase log to rust log rerouting");
@@ -164,8 +305,9 @@ impl Database {
     /// Return existing document from database
     #[inline]
     pub fn get_existing(&self, doc_id: &str) -> Result<Document> {
-        self.internal_get(doc_id, true)
-            .map(|x| Document::new_internal(x, doc_id, self))
+        self.default_collection()?
+            .ok_or_else(|| Error::LogicError("Default collection was deleted".into()))?
+            .get_existing(doc_id)
     }
     /// Compiles a query from an expression given as JSON.
     /// The expression is a predicate that describes which documents should be returned.
@@ -188,15 +330,32 @@ impl Database {
         DocEnumerator::enumerate_all_docs(self, flags)
     }
 
-    /// Register a database observer, with a callback that will be invoked after the database
-    /// changes. The callback will be called _once_, after the first change. After that it won't
-    /// be called again until all of the changes have been read by calling `Database::observed_changes`.
-    pub fn register_observer<F>(&mut self, mut callback_f: F) -> Result<()>
+    /// Registers an observer for the default collection. The callback is called
+    /// once after a change, then again after its pending changes are drained with
+    /// [`Self::observed_changes`].
+    pub fn register_observer<F>(&mut self, callback_f: F) -> Result<()>
     where
         F: FnMut() + Send + 'static,
     {
+        self.register_collection_observer(&CollectionSpec::default(), callback_f)
+    }
+
+    /// Registers an observer for changes in one collection
+    pub fn register_collection_observer<F>(
+        &mut self,
+        spec: &CollectionSpec,
+        mut callback_f: F,
+    ) -> Result<()>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        let collection = self.collection(spec)?.ok_or_else(|| {
+            Error::LogicError(
+                format!("Collection {}.{} does not exist", spec.scope(), spec.name()).into(),
+            )
+        })?;
         let db_events = self.db_events.clone();
-        let obs = DatabaseObserver::new(self, move |obs| {
+        let obs = DatabaseObserver::new(collection.handle, move |obs| {
             {
                 match db_events.lock() {
                     Ok(mut db_events) => {
@@ -226,12 +385,21 @@ impl Database {
             .clear();
     }
 
-    /// Get observed changes for this database
+    /// Drains pending changes for the default collection, leaving other collections queued
     #[inline]
     pub fn observed_changes<'a>(&'a mut self) -> ObserverdChangesIter<'a> {
+        self.observed_collection_changes(&CollectionSpec::default())
+    }
+
+    /// Drains pending changes for one collection, leaving other collections queued.
+    pub fn observed_collection_changes(
+        &mut self,
+        spec: &CollectionSpec,
+    ) -> ObserverdChangesIter<'_> {
         ObserverdChangesIter {
             db: self,
             obs_it: None,
+            collection: spec.clone(),
         }
     }
 
@@ -280,14 +448,9 @@ impl Database {
     pub fn get_indexes(
         &self,
     ) -> Result<impl FallibleStreamingIterator<Item = IndexInfo, Error = Error>> {
-        let mut c4err = c4error_init();
-        let enc_data = unsafe { c4db_getIndexesInfo(self.inner.0.as_ptr(), &mut c4err) };
-        if enc_data.buf.is_null() {
-            return Err(c4err.into());
-        }
-
-        let indexes_list = DbIndexesListIterator::new(enc_data)?;
-        Ok(indexes_list)
+        self.default_collection()?
+            .ok_or_else(|| Error::LogicError("Default collection was deleted".into()))?
+            .get_indexes()
     }
 
     /// Creates a database index, of the values of specific expressions across
@@ -303,6 +466,30 @@ impl Database {
         index_type: IndexType,
         index_options: Option<IndexOptions>,
     ) -> Result<()> {
+        self.create_index_in_collection(
+            &CollectionSpec::default(),
+            index_name,
+            expression_json,
+            index_type,
+            index_options,
+        )
+    }
+
+    /// Creates an index in the selected collection. Expressions use JSON query syntax.
+    pub fn create_index_in_collection(
+        &mut self,
+        spec: &CollectionSpec,
+        index_name: &str,
+        expression_json: &str,
+        index_type: IndexType,
+        index_options: Option<IndexOptions>,
+    ) -> Result<()> {
+        let collection = self.collection(spec)?.ok_or_else(|| {
+            Error::LogicError(
+                format!("Collection {}.{} does not exist", spec.scope(), spec.name()).into(),
+            )
+        })?;
+        collection.handle.check_valid()?;
         use IndexType::*;
         let index_type = match index_type {
             ValueIndex => C4IndexType::kC4ValueIndex,
@@ -335,10 +522,11 @@ impl Database {
                 where_: ptr::null(),
             };
             unsafe {
-                c4db_createIndex(
-                    self.inner.0.as_ptr(),
+                c4coll_createIndex(
+                    collection.handle.inner.as_ptr(),
                     index_name.into(),
                     expression_json.into(),
+                    QueryLanguage::kC4JSONQuery,
                     index_type,
                     &opts,
                     &mut c4err,
@@ -346,10 +534,11 @@ impl Database {
             }
         } else {
             unsafe {
-                c4db_createIndex(
-                    self.inner.0.as_ptr(),
+                c4coll_createIndex(
+                    collection.handle.inner.as_ptr(),
                     index_name.into(),
                     expression_json.into(),
+                    QueryLanguage::kC4JSONQuery,
                     index_type,
                     ptr::null(),
                     &mut c4err,
@@ -360,6 +549,21 @@ impl Database {
             Ok(())
         } else {
             Err(c4err.into())
+        }
+    }
+
+    pub fn delete_index_in_collection(&mut self, spec: &CollectionSpec, name: &str) -> Result<()> {
+        let collection = self.collection(spec)?.ok_or_else(|| {
+            Error::LogicError(
+                format!("Collection {}.{} does not exist", spec.scope(), spec.name()).into(),
+            )
+        })?;
+        collection.handle.check_valid()?;
+        let mut err = c4error_init();
+        if unsafe { c4coll_deleteIndex(collection.handle.inner.as_ptr(), name.into(), &mut err) } {
+            Ok(())
+        } else {
+            Err(err.into())
         }
     }
 
@@ -391,49 +595,6 @@ impl Database {
         } else {
             Err(c4err.into())
         }
-    }
-
-    pub(crate) fn do_internal_get(
-        &self,
-        doc_id: &str,
-        must_exists: bool,
-        content_level: C4DocContentLevel,
-    ) -> Result<C4DocumentOwner> {
-        let mut c4err = c4error_init();
-        let c4doc = unsafe {
-            c4db_getDoc(
-                self.inner.0.as_ptr(),
-                doc_id.as_bytes().into(),
-                must_exists,
-                content_level,
-                &mut c4err,
-            )
-        };
-        NonNull::new(c4doc)
-            .ok_or_else(|| c4err.into())
-            .map(C4DocumentOwner)
-    }
-
-    pub(crate) fn do_internal_get_opt(
-        &self,
-        doc_id: &str,
-        must_exists: bool,
-        content_level: C4DocContentLevel,
-    ) -> Result<Option<C4DocumentOwner>> {
-        match self.do_internal_get(doc_id, must_exists, content_level) {
-            Ok(x) => Ok(Some(x)),
-            Err(Error::C4Error(err))
-                if err.domain == C4ErrorDomain::LiteCoreDomain
-                    && err.code == C4ErrorCode::kC4ErrorNotFound.0 =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    pub(crate) fn internal_get(&self, doc_id: &str, must_exists: bool) -> Result<C4DocumentOwner> {
-        self.do_internal_get(doc_id, must_exists, C4DocContentLevel::kDocGetCurrentRev)
     }
 }
 

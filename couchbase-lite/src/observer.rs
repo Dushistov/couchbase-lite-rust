@@ -1,18 +1,19 @@
 use crate::{
+    collection::{CollectionHandle, CollectionSpec},
     error::{c4error_init, Error, Result},
     ffi::{
-        c4db_getCollection, c4dbobs_createOnCollection, c4dbobs_free, c4dbobs_getChanges,
-        c4dbobs_releaseChanges, kC4DefaultCollectionSpec, C4CollectionChange, C4CollectionObserver,
-        C4RevisionFlags,
+        c4dbobs_createOnCollection, c4dbobs_free, c4dbobs_getChanges, c4dbobs_releaseChanges,
+        C4CollectionChange, C4CollectionObserver, C4RevisionFlags,
     },
     Database,
 };
 use std::{mem::MaybeUninit, os::raw::c_void, ptr::NonNull};
 
 pub(crate) struct DatabaseObserver {
-    inner: NonNull<C4CollectionObserver>,
+    pub(crate) inner: NonNull<C4CollectionObserver>,
     free_callback_f: unsafe extern "C" fn(_: *mut c_void),
     boxed_callback_f: NonNull<c_void>,
+    pub(crate) collection: CollectionHandle,
 }
 
 impl Drop for DatabaseObserver {
@@ -26,7 +27,7 @@ impl Drop for DatabaseObserver {
 }
 
 impl DatabaseObserver {
-    pub(crate) fn new<F>(db: &Database, callback_f: F) -> Result<DatabaseObserver>
+    pub(crate) fn new<F>(collection: CollectionHandle, callback_f: F) -> Result<DatabaseObserver>
     where
         F: FnMut(*const C4CollectionObserver) + Send + 'static,
     {
@@ -43,18 +44,12 @@ impl DatabaseObserver {
             );
             (*boxed_f)(obs);
         }
-        let mut error = c4error_init();
-        let collection = unsafe {
-            c4db_getCollection(db.inner.0.as_ptr(), kC4DefaultCollectionSpec, &mut error)
-        };
-        if collection.is_null() {
-            return Err(error.into());
-        }
+        collection.check_valid()?;
         let boxed_f: NonNull<F> = Box::into_non_null(Box::new(callback_f));
         let mut error = c4error_init();
         let obs = unsafe {
             c4dbobs_createOnCollection(
-                collection,
+                collection.inner.as_ptr(),
                 Some(call_boxed_closure::<F>),
                 boxed_f.cast::<c_void>().as_ptr(),
                 &mut error,
@@ -65,14 +60,12 @@ impl DatabaseObserver {
                 inner,
                 free_callback_f: free_boxed_value::<F>,
                 boxed_callback_f: boxed_f.cast::<c_void>(),
+                collection,
             })
             .ok_or_else(|| {
                 unsafe { free_boxed_value::<F>(boxed_f.cast::<c_void>().as_ptr()) };
                 error.into()
             })
-    }
-    pub(crate) fn match_obs_addr(&self, obs_addr: usize) -> bool {
-        self.inner.as_ptr().addr() == obs_addr
     }
     pub(crate) fn changes_iter<'a>(&'a self) -> DbChangesIter<'a> {
         DbChangesIter { obs: self }
@@ -117,9 +110,14 @@ pub(crate) struct DbChangesIter<'obs> {
 pub struct DbChange {
     inner: C4CollectionChange,
     external: bool,
+    collection: CollectionSpec,
 }
 
 impl DbChange {
+    #[inline]
+    pub fn collection_spec(&self) -> &CollectionSpec {
+        &self.collection
+    }
     #[inline]
     pub fn external(&self) -> bool {
         self.external
@@ -162,6 +160,7 @@ impl<'obs> Iterator for DbChangesIter<'obs> {
             Some(DbChange {
                 inner: item,
                 external: observation.external,
+                collection: self.obs.collection.spec.clone(),
             })
         } else {
             None
@@ -172,6 +171,7 @@ impl<'obs> Iterator for DbChangesIter<'obs> {
 pub struct ObserverdChangesIter<'db> {
     pub(crate) db: &'db Database,
     pub(crate) obs_it: Option<DbChangesIter<'db>>,
+    pub(crate) collection: CollectionSpec,
 }
 
 impl<'db> Iterator for ObserverdChangesIter<'db> {
@@ -185,27 +185,17 @@ impl<'db> Iterator for ObserverdChangesIter<'db> {
                 }
                 self.obs_it = None;
             }
-            let obs_addr = {
+            let obs = {
                 let mut db_events = self.db.db_events.lock().expect("db_events lock failed");
                 if db_events.is_empty() {
                     return None;
                 }
-                let next_event = db_events.iter().next();
-                let obs_addr = match next_event {
-                    Some(obs_addr) => *obs_addr,
-                    None => return None,
-                };
-                db_events.remove(&obs_addr);
-                obs_addr
+                self.db.db_observers.iter().find(|obs| {
+                    obs.collection.spec == self.collection
+                        && db_events.remove(&obs.inner.as_ptr().addr())
+                })?
             };
-            let obs: Option<&'db DatabaseObserver> = self
-                .db
-                .db_observers
-                .iter()
-                .find(|obs| obs.match_obs_addr(obs_addr));
-            if let Some(obs) = obs {
-                self.obs_it = Some(obs.changes_iter());
-            }
+            self.obs_it = Some(obs.changes_iter());
         }
     }
 }

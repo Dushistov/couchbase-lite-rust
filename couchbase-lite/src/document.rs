@@ -1,11 +1,10 @@
 use crate::{
-    database::DbInner,
+    collection::{CollectionHandle, CollectionSpec},
     error::{c4error_init, Error, Result},
     ffi::{
         c4doc_getRevisionBody, c4doc_loadRevisionBody, c4doc_release, c4rev_getGeneration,
         C4Document, C4DocumentFlags, C4Revision, FLSliceResult,
     },
-    Database,
 };
 use bitflags::bitflags;
 use serde::{de::DeserializeOwned, Serialize};
@@ -18,7 +17,7 @@ pub struct Document {
     id: Box<str>,
     pub(crate) unsaved_body: Option<FLSliceResult>,
     pub(crate) inner: Option<C4DocumentOwner>,
-    pub(crate) origin: Option<DbInner>,
+    pub(crate) collection: Option<CollectionHandle>,
 }
 
 bitflags! {
@@ -44,7 +43,7 @@ impl Document {
         let unsaved_body = Some(to_fl_slice_result(data)?);
         Ok(Self {
             inner: None,
-            origin: None,
+            collection: None,
             unsaved_body,
             id: Uuid::new_v4().hyphenated().to_string().into(),
         })
@@ -58,7 +57,7 @@ impl Document {
         let unsaved_body = Some(to_fl_slice_result(data)?);
         Ok(Self {
             inner: None,
-            origin: None,
+            collection: None,
             id: doc_id.into(),
             unsaved_body,
         })
@@ -67,6 +66,11 @@ impl Document {
     #[inline]
     pub fn id(&self) -> &str {
         &self.id
+    }
+    /// The collection this document was loaded from or last saved to
+    #[inline]
+    pub fn collection_spec(&self) -> Option<&CollectionSpec> {
+        self.collection.as_ref().map(|collection| &collection.spec)
     }
     /// Decode body of document
     pub fn decode_body<T: DeserializeOwned>(self) -> Result<T> {
@@ -94,8 +98,8 @@ impl Document {
 
     /// Returns a document's current sequence in the local database.
     /// This number increases every time the document is saved, and a more recently saved document
-    /// will have a greater sequence number than one saved earlier, so sequences may be used as an
-    /// abstract 'clock' to tell relative modification times
+    /// will have a greater sequence number than one saved earlier in the same collection.
+    /// Sequence numbers cannot order changes in different collections.
     #[inline]
     pub fn sequence(&self) -> Option<u64> {
         self.inner
@@ -134,20 +138,24 @@ impl Document {
         self.inner.as_ref().map(|x| x.exists()).unwrap_or(false)
     }
 
-    pub(crate) fn new_internal<S>(inner: C4DocumentOwner, doc_id: S, db: &Database) -> Self
+    pub(crate) fn new_in_collection<S>(
+        inner: C4DocumentOwner,
+        doc_id: S,
+        collection: &CollectionHandle,
+    ) -> Self
     where
         S: Into<Box<str>>,
     {
         Self {
             inner: Some(inner),
-            origin: Some(db.inner.clone()),
+            collection: Some(collection.clone()),
             id: doc_id.into(),
             unsaved_body: None,
         }
     }
-    pub(crate) fn replace_c4doc(&mut self, doc: C4DocumentOwner, db: &Database) {
+    pub(crate) fn replace_c4doc(&mut self, doc: C4DocumentOwner, collection: &CollectionHandle) {
         self.inner = Some(doc);
-        self.origin = Some(db.inner.clone());
+        self.collection = Some(collection.clone());
     }
 }
 

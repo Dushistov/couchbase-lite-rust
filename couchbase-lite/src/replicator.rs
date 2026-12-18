@@ -3,19 +3,27 @@ mod callbacks;
 mod tokio_socket;
 
 use crate::{
+    collection::CollectionSpec,
     error::{c4error_init, Error, Result},
     ffi::{
         c4address_fromURL, c4repl_free, c4repl_getStatus, c4repl_new, c4repl_retry, c4repl_start,
-        c4repl_stop, kC4DefaultCollectionSpec, C4Address, C4CollectionSpec, C4DocumentEnded,
-        C4Progress, C4ReplicationCollection, C4Replicator, C4ReplicatorActivityLevel,
-        C4ReplicatorMode, C4ReplicatorParameters, C4ReplicatorStatus, C4RevisionFlags, C4String,
-        FLDict, FLSliceResult,
+        c4repl_stop, C4Address, C4CollectionSpec, C4DocumentEnded, C4Progress,
+        C4ReplicationCollection, C4Replicator, C4ReplicatorActivityLevel, C4ReplicatorMode,
+        C4ReplicatorParameters, C4ReplicatorStatus, C4RevisionFlags, C4String, FLDict,
+        FLSliceResult,
     },
     Database,
 };
 use callbacks::Callbacks;
 use log::trace;
-use std::{mem::MaybeUninit, num::NonZero, ptr, ptr::NonNull, str, sync::Once};
+use std::{
+    collections::HashSet,
+    mem::MaybeUninit,
+    num::NonZero,
+    ptr::{self, NonNull},
+    str,
+    sync::Once,
+};
 
 /// Replicator of database
 pub struct Replicator {
@@ -23,6 +31,38 @@ pub struct Replicator {
     callbacks: Option<Callbacks>,
     mode: ReplicatorMode,
     heartbeat_secs: Option<i32>,
+    collections: Option<Vec<ReplicationCollection>>,
+}
+
+/// One local collection and its replication settings. The parameter-level validation callback
+/// is used as the pull filter for every configured collection.
+#[derive(Clone, Debug)]
+pub struct ReplicationCollection {
+    pub spec: CollectionSpec,
+    pub push: C4ReplicatorMode,
+    pub pull: C4ReplicatorMode,
+    channels: Option<Vec<String>>,
+    document_ids: Option<Vec<String>>,
+}
+
+impl ReplicationCollection {
+    pub fn new(spec: CollectionSpec, push: C4ReplicatorMode, pull: C4ReplicatorMode) -> Self {
+        Self {
+            spec,
+            push,
+            pull,
+            channels: None,
+            document_ids: None,
+        }
+    }
+    pub fn with_channels(mut self, channels: Vec<String>) -> Self {
+        self.channels = Some(channels);
+        self
+    }
+    pub fn with_document_ids(mut self, ids: Vec<String>) -> Self {
+        self.document_ids = Some(ids);
+        self
+    }
 }
 
 /// Parameters describing a replication, used when creating `Replicator`
@@ -33,6 +73,7 @@ pub struct ReplicatorParameters<StateCallback, DocumentsEndedCallback, Validatio
     auth: ReplicatorAuthentication,
     mode: ReplicatorMode,
     heartbeat_interval: Option<NonZero<u32>>,
+    collections: Option<Vec<ReplicationCollection>>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +83,14 @@ struct ReplicatorMode {
 }
 
 impl<SC, DEC, V> ReplicatorParameters<SC, DEC, V> {
+    /// Explicit collections replace the implicit default collection. Global push/pull mode
+    /// builders only affect the implicit default, regardless of setter order.
+    pub fn with_collections(self, collections: Vec<ReplicationCollection>) -> Self {
+        Self {
+            collections: Some(collections),
+            ..self
+        }
+    }
     #[inline]
     pub fn with_auth(self, auth: ReplicatorAuthentication) -> Self {
         Self { auth, ..self }
@@ -74,6 +123,7 @@ impl<SC, DEC, V> ReplicatorParameters<SC, DEC, V> {
             auth: self.auth,
             mode: self.mode,
             heartbeat_interval: self.heartbeat_interval,
+            collections: self.collections,
         }
     }
     /// Set callback to reports back change of replicator state
@@ -92,6 +142,7 @@ impl<SC, DEC, V> ReplicatorParameters<SC, DEC, V> {
             auth: self.auth,
             mode: self.mode,
             heartbeat_interval: self.heartbeat_interval,
+            collections: self.collections,
         }
     }
     /// Set callback to reports about the replication status of documents
@@ -110,6 +161,7 @@ impl<SC, DEC, V> ReplicatorParameters<SC, DEC, V> {
             auth: self.auth,
             mode: self.mode,
             heartbeat_interval: self.heartbeat_interval,
+            collections: self.collections,
         }
     }
     /// Set push mode (from db to remote/other db)
@@ -140,7 +192,7 @@ impl Default
     for ReplicatorParameters<
         fn(ReplicatorState),
         fn(bool, &mut dyn Iterator<Item = &C4DocumentEnded>),
-        fn(C4String, C4String, C4String, C4RevisionFlags, FLDict) -> bool,
+        fn(C4CollectionSpec, C4String, C4String, C4RevisionFlags, FLDict) -> bool,
     >
 {
     fn default() -> Self {
@@ -150,6 +202,7 @@ impl Default
             documents_ended_callback: |_pushing, _doc_iter| {},
             auth: ReplicatorAuthentication::None,
             heartbeat_interval: None,
+            collections: None,
             mode: ReplicatorMode {
                 push: C4ReplicatorMode::kC4Continuous,
                 pull: C4ReplicatorMode::kC4Continuous,
@@ -234,6 +287,7 @@ impl Replicator {
             callbacks,
             params.mode,
             heartbeat_secs,
+            params.collections,
         )
     }
 
@@ -267,13 +321,16 @@ impl Replicator {
             callbacks,
             mode,
             heartbeat_secs,
+            collections,
         } = &mut self;
         let callbacks = callbacks.take().expect("replicator callbacks missing");
         let mode = *mode;
         let heartbeat_secs = *heartbeat_secs;
+        let collections = collections.take();
         // stop and delete old replicator
         drop(self);
-        let mut repl = Replicator::do_new(db, url, auth, callbacks, mode, heartbeat_secs)?;
+        let mut repl =
+            Replicator::do_new(db, url, auth, callbacks, mode, heartbeat_secs, collections)?;
         repl.start(reset)?;
         Ok(repl)
     }
@@ -298,9 +355,44 @@ impl Replicator {
         callbacks: Callbacks,
         mode: ReplicatorMode,
         heartbeat_secs: Option<i32>,
+        collections: Option<Vec<ReplicationCollection>>,
     ) -> Result<Self> {
         use consts::*;
 
+        let default_collection = [ReplicationCollection::new(
+            CollectionSpec::default(),
+            mode.push,
+            mode.pull,
+        )];
+        let effective = collections.as_deref().unwrap_or(&default_collection);
+        if effective.is_empty() {
+            return Err(Error::LogicError(
+                "Explicit replication collections cannot be empty".into(),
+            ));
+        }
+        let mut seen = HashSet::new();
+        for collection in effective {
+            if !seen.insert(&collection.spec) {
+                return Err(Error::LogicError(
+                    format!(
+                        "Duplicate replication collection {}.{}",
+                        collection.spec.scope(),
+                        collection.spec.name()
+                    )
+                    .into(),
+                ));
+            }
+            if db.collection(&collection.spec)?.is_none() {
+                return Err(Error::LogicError(
+                    format!(
+                        "Replication collection {}.{} does not exist",
+                        collection.spec.scope(),
+                        collection.spec.name()
+                    )
+                    .into(),
+                ));
+            }
+        }
         let mut remote_addr = MaybeUninit::<C4Address>::uninit();
         let mut db_name = C4String::default();
         if !unsafe { c4address_fromURL(url.into(), remote_addr.as_mut_ptr(), &mut db_name) } {
@@ -331,15 +423,41 @@ impl Replicator {
             }),
         }?;
 
-        let mut collect_opt = C4ReplicationCollection {
-            collection: kC4DefaultCollectionSpec,
-            push: mode.push,
-            pull: mode.pull,
-            optionsDictFleece: Default::default(),
-            pushFilter: None,
-            pullFilter: callbacks.validation(),
-            callbackContext: callbacks.context_ptr(),
-        };
+        let collection_options: Vec<Option<FLSliceResult>> = effective
+            .iter()
+            .map(|collection| {
+                let mut options = std::collections::BTreeMap::new();
+                if let Some(channels) = &collection.channels {
+                    options.insert("channels", channels);
+                }
+                if let Some(ids) = &collection.document_ids {
+                    options.insert("docIDs", ids);
+                }
+                if options.is_empty() {
+                    Ok(None)
+                } else {
+                    serde_fleece::to_fl_slice_result(&options)
+                        .map(Some)
+                        .map_err(Error::from)
+                }
+            })
+            .collect::<Result<_>>()?;
+        let mut native_collections: Vec<C4ReplicationCollection> = effective
+            .iter()
+            .zip(&collection_options)
+            .map(|(collection, options)| C4ReplicationCollection {
+                collection: collection.spec.native(),
+                push: collection.push,
+                pull: collection.pull,
+                optionsDictFleece: options
+                    .as_ref()
+                    .map(FLSliceResult::as_fl_slice)
+                    .unwrap_or_default(),
+                pushFilter: None,
+                pullFilter: callbacks.validation(),
+                callbackContext: callbacks.context_ptr(),
+            })
+            .collect();
 
         let repl_params = C4ReplicatorParameters {
             onStatusChanged: callbacks.status_changed(),
@@ -350,10 +468,12 @@ impl Replicator {
             callbackContext: callbacks.context_ptr(),
             socketFactory: ptr::null_mut(),
             optionsDictFleece: options_dict.as_fl_slice(),
-            collections: &mut collect_opt,
-            collectionCount: 1,
+            collections: native_collections.as_mut_ptr(),
+            collectionCount: native_collections.len(),
         };
         let mut c4err = c4error_init();
+        // LiteCore copies the collection names and options while creating the replicator.
+        // The local buffers only need to remain alive through this call.
         let repl = unsafe {
             c4repl_new(
                 db.inner.0.as_ptr(),
@@ -371,6 +491,7 @@ impl Replicator {
             callbacks: Some(callbacks),
             heartbeat_secs,
             mode,
+            collections,
         })
     }
     #[inline]
@@ -410,7 +531,7 @@ pub enum ReplicatorState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DatabaseFlags;
+    use crate::{DatabaseFlags, DEFAULT_SCOPE_ID};
     use std::sync::Arc;
 
     #[test]
@@ -448,6 +569,59 @@ mod tests {
         assert!(repl
             .restart(&db, "not-a-url", &ReplicatorAuthentication::None, false)
             .is_err());
+        assert_eq!(Arc::strong_count(&context), 1);
+    }
+
+    #[test]
+    fn test_explicit_collection_configuration_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            Database::open_with_flags(&dir.path().join("repl.cblite2"), DatabaseFlags::CREATE)
+                .unwrap();
+        let info = CollectionSpec::new_with_default_scope("info");
+        db.create_collection(&info).unwrap();
+        let entry = ReplicationCollection::new(
+            info.clone(),
+            C4ReplicatorMode::kC4Disabled,
+            C4ReplicatorMode::kC4OneShot,
+        )
+        .with_channels(vec!["news".into()])
+        .with_document_ids(vec!["one".into()]);
+
+        let make_params =
+            |collections| ReplicatorParameters::default().with_collections(collections);
+        assert!(Replicator::new(&db, "ws://localhost:4984/db", make_params(vec![])).is_err());
+        assert!(Replicator::new(
+            &db,
+            "ws://localhost:4984/db",
+            make_params(vec![entry.clone(), entry.clone()])
+        )
+        .is_err());
+        let mut explicit_scope = entry.clone();
+        explicit_scope.spec = CollectionSpec::new(DEFAULT_SCOPE_ID, "info");
+        let duplicate = Replicator::new(
+            &db,
+            "ws://localhost:4984/db",
+            make_params(vec![entry.clone(), explicit_scope]),
+        );
+        assert!(
+            matches!(duplicate, Err(Error::LogicError(message)) if message.contains("Duplicate replication collection"))
+        );
+        let missing = ReplicationCollection::new(
+            CollectionSpec::new_with_default_scope("missing"),
+            C4ReplicatorMode::kC4OneShot,
+            C4ReplicatorMode::kC4Disabled,
+        );
+        assert!(
+            Replicator::new(&db, "ws://localhost:4984/db", make_params(vec![missing])).is_err()
+        );
+
+        let context = Arc::new(());
+        let captured = context.clone();
+        let params = make_params(vec![entry]).with_state_changed_callback(move |_| {
+            let _ = &captured;
+        });
+        assert!(Replicator::new(&db, "not-a-url", params).is_err());
         assert_eq!(Arc::strong_count(&context), 1);
     }
 }

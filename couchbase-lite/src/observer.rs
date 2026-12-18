@@ -50,13 +50,13 @@ impl DatabaseObserver {
         if collection.is_null() {
             return Err(error.into());
         }
-        let boxed_f: *mut F = Box::into_raw(Box::new(callback_f));
+        let boxed_f: NonNull<F> = Box::into_non_null(Box::new(callback_f));
         let mut error = c4error_init();
         let obs = unsafe {
             c4dbobs_createOnCollection(
                 collection,
                 Some(call_boxed_closure::<F>),
-                boxed_f as *mut c_void,
+                boxed_f.cast::<c_void>().as_ptr(),
                 &mut error,
             )
         };
@@ -64,10 +64,10 @@ impl DatabaseObserver {
             .map(|inner| DatabaseObserver {
                 inner,
                 free_callback_f: free_boxed_value::<F>,
-                boxed_callback_f: unsafe { NonNull::new_unchecked(boxed_f as *mut c_void) },
+                boxed_callback_f: boxed_f.cast::<c_void>(),
             })
             .ok_or_else(|| {
-                unsafe { free_boxed_value::<F>(boxed_f as *mut c_void) };
+                unsafe { free_boxed_value::<F>(boxed_f.cast::<c_void>().as_ptr()) };
                 error.into()
             })
     }

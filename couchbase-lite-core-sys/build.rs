@@ -191,15 +191,21 @@ fn download_source_code_via_git_if_needed() -> Result<PathBuf, Box<dyn std::erro
     const URL: &str = "https://github.com/Dushistov/couchbase-lite-core";
     const COMMIT_SHA1: &str = "680f58edef737aaa4efebdc5ca70c176b07de0bb";
 
+    println!("cargo:rerun-if-env-changed=COUCHBASE_LITE_CORE_SRC_DIR");
     let git_path = which("git")?;
-    let cur_dir = env::current_dir()?;
-    let parent_dir = cur_dir
-        .parent()
-        .ok_or_else(|| format!("Can not find parent directory for current({cur_dir:?})"))?;
-    let src_dir = Path::new(&parent_dir).join("couchbase-lite-core");
+    let src_dir = match env::var_os("COUCHBASE_LITE_CORE_SRC_DIR") {
+        Some(source) => PathBuf::from(source),
+        None => {
+            let cur_dir = env::current_dir()?;
+            let parent_dir = cur_dir
+                .parent()
+                .ok_or_else(|| format!("Can not find parent directory for current({cur_dir:?})"))?;
+            parent_dir.join("couchbase-lite-core")
+        }
+    };
 
     if !src_dir.exists() {
-        fs::create_dir(&src_dir)?;
+        fs::create_dir_all(&src_dir)?;
     }
 
     let run_git_cmd = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {

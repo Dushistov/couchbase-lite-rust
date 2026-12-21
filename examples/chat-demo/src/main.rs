@@ -622,8 +622,14 @@ impl DbState {
         })
     }
 
-    fn finish_stop(&mut self) {
-        self.replication.take();
+    fn finish_stop(&mut self) -> AppResult<()> {
+        if let Some(mut replication) = self.replication.take() {
+            replication
+                .repl
+                .stop_and_wait()
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
     }
 
     fn retry(&mut self) -> AppResult<bool> {
@@ -829,10 +835,7 @@ fn stop_replication(executor: &DbExecutor) -> AppResult<()> {
     let monitor = executor.call(|state| Ok(state.request_stop()))?;
     if let Some(monitor) = monitor {
         monitor.wait_stopped()?;
-        executor.call(|state| {
-            state.finish_stop();
-            Ok(())
-        })?;
+        executor.call(|state| state.finish_stop())?;
     }
     Ok(())
 }

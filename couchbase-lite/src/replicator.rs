@@ -6,15 +6,15 @@ use crate::{
     collection::CollectionSpec,
     error::{c4error_init, Error, Result},
     ffi::{
-        c4address_fromURL, c4repl_free, c4repl_getStatus, c4repl_new, c4repl_retry, c4repl_start,
-        c4repl_stop, C4Address, C4CollectionSpec, C4DocumentEnded, C4Progress,
+        c4address_fromURL, c4repl_free, c4repl_getStatus, c4repl_newWithContextOwner, c4repl_retry,
+        c4repl_start, c4repl_stop, C4Address, C4CollectionSpec, C4DocumentEnded, C4Progress,
         C4ReplicationCollection, C4Replicator, C4ReplicatorActivityLevel, C4ReplicatorMode,
         C4ReplicatorParameters, C4ReplicatorStatus, C4RevisionFlags, C4String, FLDict,
         FLSliceResult,
     },
     Database,
 };
-use callbacks::Callbacks;
+use callbacks::{Callbacks, NativeContext};
 use log::trace;
 use std::{
     collections::HashSet,
@@ -22,12 +22,43 @@ use std::{
     num::NonZero,
     ptr::{self, NonNull},
     str,
-    sync::Once,
+    sync::{Arc, Once},
 };
 
-/// Replicator of database
+// Copying this pointer does not retain or release the native object. Replicator
+// and its cleanup job manage the owning native reference explicitly.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+struct C4ReplicatorPtr(NonNull<C4Replicator>);
+
+impl C4ReplicatorPtr {
+    fn as_ptr(&self) -> *mut C4Replicator {
+        self.0.as_ptr()
+    }
+}
+
+// SAFETY: LiteCore supports using a retained replicator on another thread:
+// - Replicator/c4ReplicatorImpl.hh: start(), stop(), getStatus(), and
+//   stopCallbacks() lock _mutex; c4RemoteReplicator.hh also locks start()/retry().
+// - C/Cpp_include/c4Replicator.hh derives from fleece::RefCounted, whose
+//   vendor/fleece/API/fleece/RefCounted.hh stores an atomic _refCount. Its
+//   _release() in vendor/fleece/Fleece/Support/RefCounted.cc deletes on last release.
+// - Replicator/c4Replicator_CAPI.cc: c4repl_free() calls stopCallbacks() and
+//   release(), allowing the owning reference to be released on the cleanup thread.
+// - LiteCore/Support/Timer.hh/~Timer and Timer.cc/Manager::unschedule wait for an
+//   executing retry timer before destruction continues. dispose() therefore frees
+//   on a separate thread, never inside that timer's callback.
+// Paths are relative to couchbase-lite-core/. This private wrapper is used only
+// while Replicator or its cleanup job owns the native reference and keeps the
+// Send + Sync callback context alive. No Rust reference to C4Replicator is exposed.
+// See also https://github.com/couchbase/couchbase-lite-core/wiki/Thread-Safety
+unsafe impl Send for C4ReplicatorPtr {}
+
+/// Database replicator. Callbacks may still execute after this value is dropped.
+/// Use [`Replicator::stop_and_wait`] for deterministic callback completion, keeping
+/// the socket transport runtime alive until shutdown finishes.
 pub struct Replicator {
-    inner: NonNull<C4Replicator>,
+    inner: Option<C4ReplicatorPtr>,
     callbacks: Option<Callbacks>,
     mode: ReplicatorMode,
     heartbeat_secs: Option<i32>,
@@ -221,17 +252,16 @@ pub enum ReplicatorAuthentication {
     None,
 }
 
-/// it should be safe to call replicator API from any thread
-/// according to <https://github.com/couchbase/couchbase-lite-core/wiki/Thread-Safety>
-unsafe impl Send for Replicator {}
-
 impl Drop for Replicator {
     fn drop(&mut self) {
-        trace!("repl drop {:?}", self.inner.as_ptr());
-        unsafe {
-            // c4repl_free releases our reference without stopping replication.
-            c4repl_stop(self.inner.as_ptr());
-            c4repl_free(self.inner.as_ptr());
+        trace!("repl drop {:?}", self.inner);
+        if let Err(error) = self.dispose() {
+            // Resource exhaustion: preserve both the native reference and its Rust
+            // cleanup owner. Neither can be freed safely on an arbitrary callback thread.
+            log::warn!("Cannot schedule replicator cleanup; retaining resources: {error}");
+            if let Some(callbacks) = self.callbacks.take() {
+                std::mem::forget(callbacks);
+            }
         }
     }
 }
@@ -294,7 +324,10 @@ impl Replicator {
     /// starts database replication
     /// * `reset` - If true, the replicator will reset its checkpoint and start replication from the beginning.
     pub fn start(&mut self, reset: bool) -> Result<()> {
-        unsafe { c4repl_start(self.inner.as_ptr(), reset) };
+        let inner = self.inner.ok_or_else(|| {
+            Error::LogicError("Replicator was disposed; use restart to recreate it".into())
+        })?;
+        unsafe { c4repl_start(inner.as_ptr(), reset) };
         let status: ReplicatorState = self.status().into();
         if let ReplicatorState::Stopped(err) = status {
             Err(err)
@@ -303,7 +336,9 @@ impl Replicator {
         }
     }
 
-    /// Full recreation of database replicator except callbacks,
+    /// Waits for the old instance's disposal before recreating the replicator with
+    /// the same user callbacks. Cannot be called from a replicator callback.
+    /// The socket runtime must progress independently during this blocking call.
     ///
     /// * `url`   - new url
     /// * `auth`  - new auth information
@@ -315,7 +350,8 @@ impl Replicator {
         auth: &ReplicatorAuthentication,
         reset: bool,
     ) -> Result<Self> {
-        // Keep this pattern exhaustive so field changes require reviewing restart.
+        self.stop_and_wait()?;
+        // Keep this pattern exhaustive so field changes require reviewing restart
         let Replicator {
             inner: _,
             callbacks,
@@ -323,7 +359,10 @@ impl Replicator {
             heartbeat_secs,
             collections,
         } = &mut self;
-        let callbacks = callbacks.take().expect("replicator callbacks missing");
+        let callbacks = callbacks
+            .take()
+            .expect("replicator callbacks missing")
+            .next_instance();
         let mode = *mode;
         let heartbeat_secs = *heartbeat_secs;
         let collections = collections.take();
@@ -338,9 +377,12 @@ impl Replicator {
     /// Tells a replicator that's in the offline state to reconnect immediately.
     /// return `true` if the replicator will reconnect, `false` if it won't.
     pub fn retry(&mut self) -> Result<bool> {
-        trace!("repl retry {:?}", self.inner.as_ptr());
+        trace!("repl retry {:?}", self.inner);
+        let inner = self
+            .inner
+            .ok_or_else(|| Error::LogicError("Replicator has been disposed".into()))?;
         let mut c4err = c4error_init();
-        let will_reconnect = unsafe { c4repl_retry(self.inner.as_ptr(), &mut c4err) };
+        let will_reconnect = unsafe { c4repl_retry(inner.as_ptr(), &mut c4err) };
         if c4err.code == 0 {
             Ok(will_reconnect)
         } else {
@@ -475,36 +517,123 @@ impl Replicator {
         // LiteCore copies the collection names and options while creating the replicator.
         // The local buffers only need to remain alive through this call.
         let repl = unsafe {
-            c4repl_new(
+            c4repl_newWithContextOwner(
                 db.inner.0.as_ptr(),
                 remote_addr,
                 db_name,
                 repl_params,
+                callbacks.native_owner(),
                 C4String::default(),
                 &mut c4err,
             )
         };
         trace!("repl new result {repl:?}");
-        let inner = NonNull::new(repl).ok_or_else(|| Error::from(c4err))?;
+        let inner = NonNull::new(repl)
+            .map(C4ReplicatorPtr)
+            .ok_or_else(|| Error::from(c4err))?;
         Ok(Replicator {
-            inner,
+            inner: Some(inner),
             callbacks: Some(callbacks),
             heartbeat_secs,
             mode,
             collections,
         })
     }
-    #[inline]
+    /// Requests stop without waiting. May synchronously deliver a status callback.
     pub fn stop(&mut self) {
-        trace!("repl stop {:?}", self.inner.as_ptr());
-        unsafe { c4repl_stop(self.inner.as_ptr()) };
+        trace!("repl stop {:?}", self.inner);
+        if let Some(inner) = self.inner {
+            unsafe { c4repl_stop(inner.as_ptr()) };
+        }
     }
+
+    /// Stops and disposes the native instance, waiting for all native callback uses
+    /// and queued Rust status deliveries to finish. Repeated calls are harmless.
+    /// Disposal can suppress pending notifications; return signals completion.
+    /// `start`/`retry` cannot reuse a disposed instance; use `restart` to recreate it.
+    ///
+    /// Returns an error inside any replicator callback. With the Tokio transport,
+    /// its socket runtime must keep running on another thread during this wait.
+    /// There is no timeout: a callback that never returns can prevent completion.
+    pub fn stop_and_wait(&mut self) -> Result<()> {
+        callbacks::check_can_wait()?;
+        self.dispose()?;
+        self.callbacks
+            .as_ref()
+            .expect("replicator callbacks missing")
+            .native_context()
+            .completion()
+            .wait();
+        Ok(())
+    }
+
+    // Keep native destruction off callback/socket threads (retry timer destruction
+    // can join an executing native timer). The job retains NativeContext through final
+    // native release, then destroys captures outside LiteCore locks.
+    fn dispose(&mut self) -> Result<()> {
+        let Some(inner) = self.inner else {
+            return Ok(());
+        };
+        struct Cleanup {
+            native: C4ReplicatorPtr,
+            native_context: Arc<NativeContext>,
+        }
+        let job = Cleanup {
+            native: inner,
+            native_context: self
+                .callbacks
+                .as_ref()
+                .expect("replicator callbacks missing")
+                .native_context()
+                .clone(),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("replicator-cleanup".into())
+            .spawn(move || {
+                let completion = job.native_context.completion();
+                // SAFETY: LiteCore permits stop/free on this thread. On successful
+                // spawn, the job takes over the wrapper's owning native reference;
+                // its callbacks remain retained through the final native release.
+                unsafe {
+                    c4repl_stop(job.native.as_ptr());
+                    c4repl_free(job.native.as_ptr());
+                }
+                job.native_context.wait_native();
+                drop(job);
+                completion.finish();
+            });
+        if let Err(error) = spawned {
+            // The thread never started, so its closure drops the native context clone.
+            // This wrapper still owns the native reference and callbacks for retry.
+            return Err(Error::LogicError(
+                format!("Cannot spawn replicator cleanup: {error}").into(),
+            ));
+        }
+        self.inner = None;
+        Ok(())
+    }
+
     #[inline]
     pub fn state(&self) -> ReplicatorState {
         self.status().into()
     }
     pub(crate) fn status(&self) -> C4ReplicatorStatus {
-        unsafe { c4repl_getStatus(self.inner.as_ptr()) }
+        self.inner
+            .map(|inner| unsafe { c4repl_getStatus(inner.as_ptr()) })
+            .unwrap_or_else(stopped_status)
+    }
+}
+
+fn stopped_status() -> C4ReplicatorStatus {
+    C4ReplicatorStatus {
+        level: C4ReplicatorActivityLevel::kC4Stopped,
+        progress: C4Progress {
+            unitsCompleted: 0,
+            unitsTotal: 0,
+            documentCount: 0,
+        },
+        error: c4error_init(),
+        flags: crate::ffi::C4ReplicatorStatusFlags(0),
     }
 }
 
@@ -533,6 +662,54 @@ mod tests {
     use super::*;
     use crate::{DatabaseFlags, DEFAULT_SCOPE_ID};
     use std::sync::Arc;
+
+    #[test]
+    fn test_stop_and_wait_disposes_never_started_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Database::open_with_flags(&dir.path().join("dispose.cblite2"), DatabaseFlags::CREATE)
+                .unwrap();
+        let captured = Arc::new(());
+        let context = captured.clone();
+        let mut repl = Replicator::new(
+            &db,
+            "ws://localhost:4984/db",
+            ReplicatorParameters::default().with_state_changed_callback(move |_| {
+                let _ = &context;
+            }),
+        )
+        .unwrap();
+        repl.stop_and_wait().unwrap();
+        repl.stop_and_wait().unwrap();
+        repl.stop();
+        assert!(matches!(repl.state(), ReplicatorState::Stopped(_)));
+        assert!(repl.start(false).is_err());
+        assert!(repl.retry().is_err());
+        drop(repl);
+        assert_eq!(Arc::strong_count(&captured), 1);
+    }
+
+    #[test]
+    fn test_callback_released_on_native_creation_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Database::open_with_flags(&dir.path().join("failure.cblite2"), DatabaseFlags::CREATE)
+                .unwrap();
+        let captured = Arc::new(());
+        let context = captured.clone();
+        let result = Replicator::new(
+            &db,
+            "ws://localhost:4984/db",
+            ReplicatorParameters::default()
+                .with_push_mode(C4ReplicatorMode::kC4Disabled)
+                .with_pull_mode(C4ReplicatorMode::kC4Disabled)
+                .with_state_changed_callback(move |_| {
+                    let _ = &context;
+                }),
+        );
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&captured), 1);
+    }
 
     #[test]
     fn test_callback_released_when_replicator_creation_fails() {

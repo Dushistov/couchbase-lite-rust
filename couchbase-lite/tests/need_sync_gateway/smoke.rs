@@ -131,6 +131,7 @@ fn replicate_once(
             _ => {}
         }
     }
+    replicator.stop_and_wait().unwrap();
 }
 
 fn replicate_explicit_default_without_reset(
@@ -159,6 +160,7 @@ fn replicate_explicit_default_without_reset(
     let mut repl = Replicator::new(db, url, params).unwrap();
     repl.start(false).unwrap();
     wait_for_collection_replication(&state_rx);
+    repl.stop_and_wait().unwrap();
     drop(repl);
     ended.load(Ordering::SeqCst)
 }
@@ -394,6 +396,7 @@ fn replicate_collections_once(
         repl = repl.restart(db, url, &auth, false).unwrap();
         wait_for_collection_replication(&state_rx);
     }
+    repl.stop_and_wait().unwrap();
     drop(repl);
 }
 

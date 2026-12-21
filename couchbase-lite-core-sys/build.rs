@@ -189,7 +189,7 @@ fn download_source_code_via_git_if_needed() -> Result<PathBuf, Box<dyn std::erro
     use which::which;
 
     const URL: &str = "https://github.com/Dushistov/couchbase-lite-core";
-    const COMMIT_SHA1: &str = "680f58edef737aaa4efebdc5ca70c176b07de0bb";
+    const COMMIT_SHA1: &str = "7ade381026c193755abd17d68887d4b97a54c316";
 
     println!("cargo:rerun-if-env-changed=COUCHBASE_LITE_CORE_SRC_DIR");
     let git_path = which("git")?;

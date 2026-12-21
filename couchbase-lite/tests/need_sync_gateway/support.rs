@@ -50,6 +50,8 @@ pub(super) fn stop_and_wait(
             None => panic!("replicator state channel closed before it stopped"),
         }
     }
+    repl.stop_and_wait()
+        .expect("native callback ownership did not finish");
 }
 
 fn get_env_var(name: &str) -> Result<String, String> {

@@ -251,7 +251,8 @@ fn download_source_code_via_git_if_needed() -> Result<PathBuf, Box<dyn std::erro
     if !commit_ok {
         println!("fetching {COMMIT_SHA1} from {URL}");
         run_git_cmd(&["fetch", "--depth", "1", "origin", COMMIT_SHA1])?;
-        run_git_cmd(&["reset", "--hard", "FETCH_HEAD"])?;
+        // Preserve local fork work. Checkout will refuse conflicting modifications.
+        run_git_cmd(&["checkout", "--detach", "FETCH_HEAD"])?;
         run_git_cmd(&[
             "submodule",
             "update",
